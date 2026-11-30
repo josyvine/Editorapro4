@@ -7,7 +7,8 @@ import java.io.File
 enum class MainTab {
     STUDIO,
     AI_LOGIC,
-    SETTINGS
+    SETTINGS,
+    HELP
 }
 
 enum class ProcessStatus {
@@ -136,6 +137,11 @@ data class AppState(
 
     // Persisted Crash Report
     val persistedCrashReport: PersistedCrashReport? = null,
+
+    // Contact Us
+    val isSendingContact: Boolean = false,
+    val contactSubmitSuccess: Boolean = false,
+    val contactErrorMessage: String? = null,
 
     // Toast
     val toastMessage: String? = null,
