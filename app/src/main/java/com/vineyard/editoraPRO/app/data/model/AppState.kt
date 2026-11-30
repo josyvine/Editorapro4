@@ -83,6 +83,15 @@ data class AppState(
     val externalScriptInput: String = "",
     val stage2Monitor: ProcessMonitorState = ProcessMonitorState(),
 
+    // Zero-Click Object & Motion Tracking (Step 1 Ref & Step 2 Clips)
+    val refTrackingReport: ClipTrackingReport? = null,
+    val userClipTrackingReports: Map<String, ClipTrackingReport> = emptyMap(),
+    val isAnalyzingTracking: Boolean = false,
+    val trackingTargetLabel: String = "",
+    val trackingStatusText: String = "",
+    val trackingProgress: Float = 0f,
+    val includeTrackingInPrompts: Boolean = true,
+
     // Step 3: Output Preview, QA & Export
     val canvasWidth: Int = 540,
     val canvasHeight: Int = 960,
