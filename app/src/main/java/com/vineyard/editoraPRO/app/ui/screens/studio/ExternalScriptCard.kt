@@ -43,6 +43,8 @@ fun ExternalScriptCard(
     isBusy: Boolean,
     hasRefAudio: Boolean,
     refName: String,
+    hasTrackingData: Boolean = false,
+    trackingSummaryText: String = "",
     onBuildPromptPack: () -> String,
     onScriptChanged: (String) -> Unit,
     onRunOffline: () -> Unit,
@@ -122,6 +124,29 @@ fun ExternalScriptCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                if (trackingSummaryText.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = trackingSummaryText,
+                            color = if (hasTrackingData) EditoraAccentCyan else EditoraTextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        StatusPill(
+                            text = if (hasTrackingData) "Tracking: Included" else "Tracking: Excluded",
+                            tone = if (hasTrackingData) PillTone.READY else PillTone.NEUTRAL
+                        )
+                    }
+                }
             }
         }
 
@@ -135,7 +160,13 @@ fun ExternalScriptCard(
                     val pack = onBuildPromptPack()
                     if (pack.isNotBlank()) {
                         clipboard.setText(AnnotatedString(pack))
-                        onShowToast("Prompt Pack copied! Paste into AI Studio Web.")
+                        onShowToast(
+                            if (hasTrackingData) {
+                                "Prompt Pack + Tracking Data copied! Paste into AI Studio Web."
+                            } else {
+                                "Prompt Pack copied! Paste into AI Studio Web."
+                            }
+                        )
                     }
                 },
                 tone = EditoraButtonTone.SECONDARY,
