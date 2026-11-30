@@ -1,7 +1,9 @@
 package com.vineyard.editoraPRO.app.ui
 
 import com.vineyard.editoraPRO.app.data.model.ClipAsset
+import com.vineyard.editoraPRO.app.data.model.ClipTrackingReport
 import com.vineyard.editoraPRO.app.data.model.ReferenceBlueprint
+import com.vineyard.editoraPRO.app.data.model.TrackingExportFormatter
 import com.vineyard.editoraPRO.app.data.remote.GeminiPrompts
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -99,7 +101,9 @@ object StagePromptFactory {
         beats: List<Double>,
         toolsCode: String,
         clips: List<ClipAsset>,
-        customAudioBeats: List<Double>
+        customAudioBeats: List<Double>,
+        refTracking: ClipTrackingReport? = null,
+        userClipTracking: List<ClipTrackingReport> = emptyList()
     ): String {
         val meta = refAnalysis.meta
         val firstAsset = clips.firstOrNull()
@@ -108,8 +112,9 @@ object StagePromptFactory {
         val cutsList = sceneCuts.ifEmpty { meta.sceneCutsSec }
         val beatsList = beats.ifEmpty { meta.beatsSec }
         val clipSummaries = buildClipSummariesJson(clips)
+        val trackingLines = buildTrackingPromptSection(refTracking, userClipTracking)
 
-        return listOfNotNull(
+        return (listOfNotNull(
             "You are an expert AI Video Editor, WebGL2/OpenGL ES 3.0 Shader Engineer & Real-Time Canvas2D Director.",
             "Generate complete, high-craft JavaScript rendering code combining the Reference Video's exact 1:1 editing mechanics WITH 100% of the User's Prompt instructions and Uploaded Media Assets.",
             "",
@@ -126,7 +131,8 @@ object StagePromptFactory {
             "UPLOADED USER MEDIA ITEMS (${clips.size} items, clipIndex 0..${max(0, clips.size - 1)}):",
             clipSummaries,
             "REFERENCE ASPECT RATIO: $refAspectStr | PRIMARY USER MEDIA NATIVE SIZE: $userAspectStr",
-            if (customAudioBeats.isNotEmpty()) "CUSTOM ATTACHED AUDIO BEATS (sec): $customAudioBeats" else null,
+            if (customAudioBeats.isNotEmpty()) "CUSTOM ATTACHED AUDIO BEATS (sec): $customAudioBeats" else null
+        ) + trackingLines + listOf(
             "",
             GeminiPrompts.RUNTIME_DOC_STRING,
             "",
@@ -161,7 +167,7 @@ object StagePromptFactory {
             "",
             "Section 3: On a new line output exact marker: ===CODE_RESULT===",
             "Then output ONLY raw executable JavaScript defining `async function init(clips)` and `async function renderFrame(ctx, width, height, t, duration, clips)`."
-        ).joinToString("\n")
+        )).joinToString("\n")
     }
 
     fun buildStage2NoRefPrompt(
@@ -169,7 +175,8 @@ object StagePromptFactory {
         clips: List<ClipAsset>,
         customAudioName: String,
         customAudioDurationSec: Float,
-        customAudioBeats: List<Double>
+        customAudioBeats: List<Double>,
+        userClipTracking: List<ClipTrackingReport> = emptyList()
     ): String {
         val defaultDur = when {
             customAudioDurationSec > 0.2f -> customAudioDurationSec.roundToInt().coerceIn(5, 30)
@@ -178,8 +185,9 @@ object StagePromptFactory {
         }
         val firstAsset = clips.firstOrNull()
         val clipSummaries = buildClipSummariesJson(clips)
+        val trackingLines = buildTrackingPromptSection(null, userClipTracking)
 
-        return listOfNotNull(
+        return (listOfNotNull(
             "You are an elite AI Video Director, WebGL2/OpenGL ES 3.0 Shader Engineer & Procedural Canvas2D Animator.",
             "There is NO reference video — you are creating the entire video edit and/or procedural animation from scratch based strictly on the User's Prompt and any Uploaded Media Assets.",
             "",
@@ -190,7 +198,8 @@ object StagePromptFactory {
                 "ATTACHED CUSTOM AUDIO: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s). Detected beat peaks (sec): $customAudioBeats"
             } else {
                 "AUDIO HANDLING: Check `hasAudio` on uploaded clips above! If the user asks to use a clip's audio, call `const buf = runtime.extractAudio(clips[idx]); if (buf) runtime.setAudioBuffer(buf);` inside `init(clips)`. Only if no clip audio is used AND the prompt implies music/sound, you MAY synthesize an `AudioBuffer` via `OfflineAudioContext` and pass it to `runtime.setAudioBuffer(...)`."
-            },
+            }
+        ) + trackingLines + listOf(
             "",
             GeminiPrompts.RUNTIME_DOC_STRING,
             "",
@@ -222,7 +231,26 @@ object StagePromptFactory {
             "",
             "Section 3: On a new line output exact marker: ===CODE_RESULT===",
             "Then output ONLY raw executable JavaScript defining `async function init(clips)` and `async function renderFrame(ctx, width, height, t, duration, clips)`."
-        ).joinToString("\n")
+        )).joinToString("\n")
+    }
+
+    private fun buildTrackingPromptSection(
+        refTracking: ClipTrackingReport?,
+        userClipTracking: List<ClipTrackingReport>
+    ): List<String> {
+        if (refTracking == null && userClipTracking.isEmpty()) return emptyList()
+        val bundleText = TrackingExportFormatter.formatTrackingBundle(refTracking, userClipTracking)
+        return listOf(
+            "",
+            "PRE-VERIFIED ON-DEVICE OBJECT & MOTION TRACKING DATA (ZERO-CLICK TELEMETRY):",
+            "- Coordinates `(cx, cy, x, y, w, h)` are normalized `[0..1]` in screen top-left origin (`y=0` top, `y=1` bottom), aligned to target canvas cover-crop; `shotId` marks hard scene cuts (`gridCell` shows spatial grid cell e.g. `B2`).",
+            "- CRITICAL TRACKING RULES WHEN THIS DATA IS PRESENT:",
+            "  1) Embed the verified `shots` and `tracks` keyframe array directly as a constant in your JS code — DO NOT waste startup time scanning frames with `runtime.detectBoxes(...)` in `init(clips)`!",
+            "  2) Interpolate `(cx, cy, x, y, w, h)` ONLY between adjacent keyframes sharing the SAME `shotId` — snap immediately on `shotId` changes so effects/portals never lag behind or smear across cuts!",
+            "  3) Pass `{ boxes: [{ x, y, width: w, height: h }], points: [{ x: cx, y: cy, label: 1 }] }` directly to `runtime.segmentSam(...)` (key SAM cache by `shotId + timeWindow` so masks never leak across cuts).",
+            "  4) In GLSL shaders (`v_uv.y = 1` top, `0` bottom), convert screen `cy` using `glY = 1.0 - cy`.",
+            bundleText
+        )
     }
 
     fun buildClipSummariesJson(clips: List<ClipAsset>): String {
