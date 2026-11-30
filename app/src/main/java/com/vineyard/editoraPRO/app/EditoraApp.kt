@@ -12,6 +12,7 @@ import com.vineyard.editoraPRO.app.domain.engine.QuickJsRunner
 import com.vineyard.editoraPRO.app.domain.export.VideoExporter
 import com.vineyard.editoraPRO.app.domain.qa.VisualQaManager
 import com.vineyard.editoraPRO.app.domain.vision.SmartSegmenter
+import com.vineyard.editoraPRO.app.domain.vision.SubjectTrackerAnalyzer
 import com.vineyard.editoraPRO.app.security.SecurityGuard
 
 class EditoraApp : Application(), ImageLoaderFactory {
@@ -54,6 +55,7 @@ class StudioServiceContainer(
     onLog: (String) -> Unit
 ) {
     val smartSegmenter = SmartSegmenter(app, onLog = onLog)
+    val subjectTrackerAnalyzer = SubjectTrackerAnalyzer(app, smartSegmenter, onLog = onLog)
     val glShaderRunner = GlShaderRunner()
     val quickJsRunner = QuickJsRunner(smartSegmenter, glShaderRunner, onLog = onLog)
     val videoExporter = VideoExporter(app)
