@@ -172,7 +172,17 @@ fun AppNavigation(
                                 onSetMaskPinMode = viewModel::setMaskPinMode,
                                 onAddMaskPin = viewModel::addMaskCorrectionPin,
                                 onUndoMaskPin = viewModel::undoLastMaskCorrectionPin,
-                                onClearMaskPins = viewModel::clearAllMaskCorrectionPins
+                                onClearMaskPins = viewModel::clearAllMaskCorrectionPins,
+                                onAnalyzeRefTracking = viewModel::analyzeReferenceTracking,
+                                onAnalyzeClipsTracking = viewModel::analyzeUserClipsTracking,
+                                onCancelTracking = viewModel::cancelTrackingAnalysis,
+                                onToggleIncludeTracking = viewModel::setIncludeTrackingInPrompts,
+                                onGetRefTrackingText = {
+                                    viewModel.buildTrackingExportText(includeRef = true, includeUserClips = false)
+                                },
+                                onGetTrackingExportText = {
+                                    viewModel.buildTrackingExportText(includeRef = true, includeUserClips = true)
+                                }
                             )
                             MainTab.AI_LOGIC -> AiLogicScreen(
                                 state = state,
