@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Patterns
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -36,7 +37,9 @@ import com.vineyard.editoraPRO.app.domain.media.FrameExtractor
 import com.vineyard.editoraPRO.app.domain.media.FramePixelStats
 import com.vineyard.editoraPRO.app.domain.media.InspectionSheetBuilder
 import com.vineyard.editoraPRO.app.domain.vision.MaskPatchTracker
+import com.vineyard.editoraPRO.app.security.NativeBridge
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,8 +50,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -73,6 +82,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val previewProxyRenderer = PreviewProxyRenderer(app, services.videoExporter)
     private val audioPlayer = AudioPreviewPlayer()
     private val drawMutex = Mutex()
+    private val contactClient by lazy { OkHttpClient() }
 
     @Volatile
     private var currentBreadcrumbStage: String = "Idle"
@@ -2181,6 +2191,106 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         return ParsedYoutubeRef(id = cleanId, watchUrl = "https://www.youtube.com/watch?v=$cleanId")
     }
 
+    // ---- Contact Us (Formspree) ----
+
+    fun resetContactState() {
+        _uiState.update {
+            it.copy(
+                isSendingContact = false,
+                contactSubmitSuccess = false,
+                contactErrorMessage = null
+            )
+        }
+    }
+
+    fun sendContactMessage(name: String, email: String, message: String) {
+        if (_uiState.value.isSendingContact) return
+        val cleanName = name.trim()
+        val cleanEmail = email.trim()
+        val cleanMessage = message.trim()
+
+        if (cleanName.isBlank()) {
+            _uiState.update { it.copy(contactErrorMessage = "Please enter your name.") }
+            return
+        }
+        if (cleanEmail.isBlank() || !Patterns.EMAIL_ADDRESS.matcher(cleanEmail).matches()) {
+            _uiState.update { it.copy(contactErrorMessage = "Please enter a valid email address.") }
+            return
+        }
+        if (cleanMessage.isBlank()) {
+            _uiState.update { it.copy(contactErrorMessage = "Please enter your message.") }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isSendingContact = true,
+                    contactErrorMessage = null,
+                    contactSubmitSuccess = false
+                )
+            }
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val endpoint = NativeBridge.getContactEndpoint()
+                    if (endpoint.isBlank()) {
+                        throw IllegalStateException("Contact service endpoint is unavailable.")
+                    }
+                    val json = JSONObject().apply {
+                        put("name", cleanName)
+                        put("email", cleanEmail)
+                        put("message", cleanMessage)
+                        put("_subject", "editoraPRO Contact Us from $cleanName")
+                    }
+                    val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                    val request = Request.Builder()
+                        .url(endpoint)
+                        .addHeader("Accept", "application/json")
+                        .post(body)
+                        .build()
+
+                    contactClient.newCall(request).execute().use { response ->
+                        Triple(response.isSuccessful, response.code, response.body?.string().orEmpty())
+                    }
+                }
+
+                val (isSuccessful, code, respBody) = result
+                if (isSuccessful) {
+                    appendLog("Contact Us message sent via Formspree.")
+                    _uiState.update {
+                        it.copy(
+                            contactSubmitSuccess = true,
+                            contactErrorMessage = null
+                        )
+                    }
+                    showToast("Message sent successfully! Thank you for reaching out.")
+                } else {
+                    val parsedError = runCatching {
+                        val errJson = JSONObject(respBody)
+                        errJson.optString("error").takeIf { it.isNotBlank() }
+                            ?: errJson.optJSONArray("errors")?.optJSONObject(0)?.optString("message")
+                                ?.takeIf { it.isNotBlank() }
+                    }.getOrNull() ?: "HTTP $code"
+                    appendLog("Contact Us failed: $parsedError")
+                    _uiState.update {
+                        it.copy(contactErrorMessage = "Failed to send message: $parsedError")
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                appendLog("Contact Us network error: ${e.message}")
+                _uiState.update {
+                    it.copy(
+                        contactErrorMessage = "Network error: ${e.message ?: "Unable to send message"}"
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isSendingContact = false) }
+            }
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         activeStageJob?.cancel()
@@ -2192,5 +2302,4 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         services.release()
     }
 }
-
 
