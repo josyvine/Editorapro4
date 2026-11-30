@@ -54,11 +54,10 @@ import androidx.compose.ui.window.DialogProperties
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBg
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBorder
-import com.vineyard.editoraPRO.app.ui.theme.EditoraRed
+import com.vineyard.editoraPRO.app.ui.theme.EditoraDanger
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
-import com.vineyard.editoraPRO.app.ui.theme.EditoraTextSecondary
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,7 +84,7 @@ fun ContactUsDialog(
         disabledContainerColor = EditoraSurface.copy(alpha = 0.7f),
         cursorColor = EditoraAccentCyan,
         focusedLabelColor = EditoraAccentCyan,
-        unfocusedLabelColor = EditoraTextSecondary,
+        unfocusedLabelColor = EditoraTextMuted,
         focusedPlaceholderColor = EditoraTextMuted,
         unfocusedPlaceholderColor = EditoraTextMuted,
         focusedLeadingIconColor = EditoraAccentCyan,
@@ -151,7 +150,7 @@ fun ContactUsDialog(
                         text = "Send us your questions, feedback, or bug reports directly and we will get back to you.",
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
-                        color = EditoraTextSecondary
+                        color = EditoraTextMuted
                     )
 
                     OutlinedTextField(
@@ -212,12 +211,12 @@ fun ContactUsDialog(
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
-                            color = EditoraRed.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, EditoraRed.copy(alpha = 0.45f))
+                            color = EditoraDanger.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, EditoraDanger.copy(alpha = 0.45f))
                         ) {
                             Text(
                                 text = errorMessage,
-                                color = EditoraRed,
+                                color = EditoraDanger,
                                 fontSize = 13.sp,
                                 lineHeight = 18.sp,
                                 modifier = Modifier.padding(12.dp)
