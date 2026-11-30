@@ -39,6 +39,7 @@ import com.vineyard.editoraPRO.app.ui.StudioViewModel
 import com.vineyard.editoraPRO.app.ui.components.BottomNavBar
 import com.vineyard.editoraPRO.app.ui.components.SideNavRail
 import com.vineyard.editoraPRO.app.ui.components.TopBar
+import com.vineyard.editoraPRO.app.ui.screens.help.HelpScreen
 import com.vineyard.editoraPRO.app.ui.screens.logic.AiLogicScreen
 import com.vineyard.editoraPRO.app.ui.screens.settings.SettingsScreen
 import com.vineyard.editoraPRO.app.ui.screens.studio.StudioScreen
@@ -202,6 +203,13 @@ fun AppNavigation(
                                 onResetPricingOverride = viewModel::resetModelPricingOverride,
                                 onClearEditUsage = viewModel::clearCurrentEditUsage,
                                 onResetLifetimeUsage = viewModel::resetLifetimeUsage
+                            )
+                            MainTab.HELP -> HelpScreen(
+                                isSendingContact = state.isSendingContact,
+                                contactSubmitSuccess = state.contactSubmitSuccess,
+                                contactErrorMessage = state.contactErrorMessage,
+                                onResetContactState = viewModel::resetContactState,
+                                onSendContactMessage = viewModel::sendContactMessage
                             )
                         }
                     }
