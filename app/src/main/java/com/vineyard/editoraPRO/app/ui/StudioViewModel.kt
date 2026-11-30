@@ -13,6 +13,7 @@ import com.vineyard.editoraPRO.app.StudioServiceContainer
 import com.vineyard.editoraPRO.app.data.model.ApiKeyEntry
 import com.vineyard.editoraPRO.app.data.model.AppState
 import com.vineyard.editoraPRO.app.data.model.ClipAsset
+import com.vineyard.editoraPRO.app.data.model.ClipTrackingReport
 import com.vineyard.editoraPRO.app.data.model.GeminiPart
 import com.vineyard.editoraPRO.app.data.model.MainTab
 import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
@@ -28,6 +29,7 @@ import com.vineyard.editoraPRO.app.data.model.SessionDiagnosticSnapshot
 import com.vineyard.editoraPRO.app.data.model.Stage2PlanResult
 import com.vineyard.editoraPRO.app.data.model.ThinkingLevel
 import com.vineyard.editoraPRO.app.data.model.TokenUsageSnapshot
+import com.vineyard.editoraPRO.app.data.model.TrackingExportFormatter
 import com.vineyard.editoraPRO.app.data.model.UsageStage
 import com.vineyard.editoraPRO.app.data.remote.ModelPricingCatalog
 import com.vineyard.editoraPRO.app.domain.engine.ExternalStudioScriptHelper
@@ -96,6 +98,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var refAudioBuffer: PcmAudioBuffer? = null
     private var customAudioBuffer: PcmAudioBuffer? = null
     private var activeStageJob: Job? = null
+    private var trackingJob: Job? = null
     private var playbackJob: Job? = null
     private var seekJob: Job? = null
     private var previewProxyJob: Job? = null
@@ -578,6 +581,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun clearReference(silent: Boolean = false) {
+        if (_uiState.value.isAnalyzingTracking && _uiState.value.trackingTargetLabel == "reference") {
+            cancelTrackingAnalysis()
+        }
         refAudioBuffer = null
         _uiState.update {
             it.copy(
@@ -595,6 +601,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 refCutSheetB64 = null,
                 refStoryboardB64 = null,
                 refAnalysis = null,
+                refTrackingReport = null,
                 toolsCode = "",
                 step1Done = false,
                 stage1Monitor = ProcessMonitorState(),
@@ -775,6 +782,220 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         syncCrashCheckpoint("Idle", inProgress = false, forceFlush = true)
     }
 
+    // ---- Zero-Click Auto Object & Motion Tracking (No API) ----
+
+    fun setIncludeTrackingInPrompts(enabled: Boolean) {
+        _uiState.update { it.copy(includeTrackingInPrompts = enabled) }
+    }
+
+    fun cancelTrackingAnalysis() {
+        trackingJob?.cancel()
+        trackingJob = null
+        _uiState.update {
+            it.copy(
+                isAnalyzingTracking = false,
+                trackingTargetLabel = "",
+                trackingStatusText = "Object tracking cancelled.",
+                trackingProgress = 0f
+            )
+        }
+    }
+
+    fun analyzeReferenceTracking() {
+        val st = _uiState.value
+        val file = st.refFile
+        if (st.refSourceType != ReferenceSourceType.FILE || file == null || !file.exists()) {
+            showToast("Upload a local reference video first.")
+            return
+        }
+        if (st.isAnalyzingTracking) {
+            showToast("Object tracking is already running.")
+            return
+        }
+
+        trackingJob?.cancel()
+        trackingJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isAnalyzingTracking = true,
+                    trackingTargetLabel = "reference",
+                    trackingProgress = 0.03f,
+                    trackingStatusText = "Scanning reference video objects (No API)..."
+                )
+            }
+            try {
+                val cur = _uiState.value
+                val report = services.subjectTrackerAnalyzer.analyzeVideoFile(
+                    videoFile = file,
+                    clipIndex = -1,
+                    sourceRole = "reference",
+                    clipName = cur.refName.ifBlank { file.name },
+                    durationSec = cur.refDurationSec,
+                    width = cur.refWidth,
+                    height = cur.refHeight,
+                    existingSceneCutsSec = cur.refSceneCuts,
+                    targetAspectW = cur.refWidth.takeIf { it > 0 } ?: 9,
+                    targetAspectH = cur.refHeight.takeIf { it > 0 } ?: 16,
+                    onProgress = { prog, msg ->
+                        _uiState.update {
+                            it.copy(trackingProgress = prog.coerceIn(0f, 1f), trackingStatusText = msg)
+                        }
+                    }
+                )
+                _uiState.update {
+                    it.copy(
+                        refTrackingReport = report,
+                        isAnalyzingTracking = false,
+                        trackingTargetLabel = "",
+                        trackingProgress = 1f,
+                        trackingStatusText = "Reference tracked: ${report.summaryLine}"
+                    )
+                }
+                appendLog("Zero-click reference tracking complete → ${report.summaryLine}")
+                showToast("Reference tracking ready! Copy or download below.")
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isAnalyzingTracking = false,
+                        trackingTargetLabel = "",
+                        trackingProgress = 0f,
+                        trackingStatusText = "Reference tracking cancelled."
+                    )
+                }
+                appendLog("Reference object tracking cancelled by user.")
+            } catch (err: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isAnalyzingTracking = false,
+                        trackingTargetLabel = "",
+                        trackingProgress = 0f,
+                        trackingStatusText = "Tracking error: ${err.message}"
+                    )
+                }
+                appendLog("Reference tracking error: ${err.message}")
+                showToast("Tracking failed: ${err.message}")
+            }
+        }
+    }
+
+    fun analyzeUserClipsTracking() {
+        val st = _uiState.value
+        if (st.userClips.isEmpty()) {
+            showToast("Upload at least one image or video clip first.")
+            return
+        }
+        if (st.isAnalyzingTracking) {
+            showToast("Object tracking is already running.")
+            return
+        }
+
+        trackingJob?.cancel()
+        trackingJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isAnalyzingTracking = true,
+                    trackingTargetLabel = "clips",
+                    trackingProgress = 0.03f,
+                    trackingStatusText = "Starting zero-click tracking for ${st.userClips.size} clip(s)..."
+                )
+            }
+            try {
+                val cur = _uiState.value
+                val firstClip = cur.userClips.firstOrNull()
+                val targetW = cur.refAnalysis?.meta?.aspectWidth?.takeIf { it > 0 }
+                    ?: cur.refWidth.takeIf { it > 0 }
+                    ?: firstClip?.width?.takeIf { it > 0 }
+                    ?: 9
+                val targetH = cur.refAnalysis?.meta?.aspectHeight?.takeIf { it > 0 }
+                    ?: cur.refHeight.takeIf { it > 0 }
+                    ?: firstClip?.height?.takeIf { it > 0 }
+                    ?: 16
+
+                val results = cur.userClipTrackingReports.toMutableMap()
+                val totalClips = cur.userClips.size.coerceAtLeast(1)
+
+                for ((idx, clip) in cur.userClips.withIndex()) {
+                    val baseProg = idx.toFloat() / totalClips.toFloat()
+                    val report = services.subjectTrackerAnalyzer.analyzeClipAsset(
+                        clip = clip,
+                        clipIndex = idx,
+                        targetAspectW = targetW,
+                        targetAspectH = targetH,
+                        onProgress = { subProg, msg ->
+                            val overall = (baseProg + (subProg / totalClips.toFloat())).coerceIn(0f, 1f)
+                            _uiState.update {
+                                it.copy(
+                                    trackingProgress = overall,
+                                    trackingStatusText = "Clip #$idx/${totalClips}: $msg"
+                                )
+                            }
+                        }
+                    )
+                    results[clip.id] = report
+                    _uiState.update { it.copy(userClipTrackingReports = results.toMap()) }
+                    appendLog("Zero-click tracking clip #$idx (${clip.name}) → ${report.summaryLine}")
+                }
+
+                _uiState.update {
+                    it.copy(
+                        isAnalyzingTracking = false,
+                        trackingTargetLabel = "",
+                        trackingProgress = 1f,
+                        trackingStatusText = "Tracked ${cur.userClips.size} clip(s) — ready to Copy / Download or use in AI Studio!"
+                    )
+                }
+                showToast("Object tracking complete for ${cur.userClips.size} clip(s)!")
+            } catch (ce: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isAnalyzingTracking = false,
+                        trackingTargetLabel = "",
+                        trackingProgress = 0f,
+                        trackingStatusText = "Clip tracking cancelled."
+                    )
+                }
+                appendLog("Clip object tracking cancelled by user.")
+            } catch (err: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isAnalyzingTracking = false,
+                        trackingTargetLabel = "",
+                        trackingProgress = 0f,
+                        trackingStatusText = "Tracking error: ${err.message}"
+                    )
+                }
+                appendLog("Clip tracking error: ${err.message}")
+                showToast("Tracking failed: ${err.message}")
+            }
+        }
+    }
+
+    fun buildTrackingExportText(
+        includeRef: Boolean = true,
+        includeUserClips: Boolean = true
+    ): String {
+        val cur = _uiState.value
+        val refReport = if (includeRef) cur.refTrackingReport else null
+        val clipReports = if (includeUserClips) {
+            cur.userClips.mapIndexedNotNull { idx, clip ->
+                cur.userClipTrackingReports[clip.id]?.copy(clipIndex = idx)
+            }
+        } else {
+            emptyList()
+        }
+        return TrackingExportFormatter.formatTrackingBundle(refReport, clipReports)
+    }
+
+    fun writeTrackingFileAndGetUri(
+        includeRef: Boolean = true,
+        includeUserClips: Boolean = true
+    ): Uri {
+        val dir = File(app.cacheDir, "tracking").apply { mkdirs() }
+        val file = File(dir, "editora-tracking-${System.currentTimeMillis()}.txt")
+        file.writeText(buildTrackingExportText(includeRef, includeUserClips))
+        return FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+    }
+
     // ---- Step 2: User Media, Audio & Prompts ----
 
     fun addUserClips(uris: List<Uri>) {
@@ -855,7 +1076,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         services.quickJsRunner.clearVisionCaches()
         _uiState.update { st ->
             if (index !in st.userClips.indices) st
-            else st.copy(userClips = st.userClips.toMutableList().apply { removeAt(index) })
+            else {
+                val removedId = st.userClips[index].id
+                val updatedList = st.userClips.toMutableList().apply { removeAt(index) }
+                st.copy(
+                    userClips = updatedList,
+                    userClipTrackingReports = st.userClipTrackingReports - removedId
+                )
+            }
         }
     }
 
@@ -931,6 +1159,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun buildExternalAiStudioPrompt(): String {
         val cur = _uiState.value
+        val refTrack = if (cur.includeTrackingInPrompts) cur.refTrackingReport else null
+        val clipTrackings = if (cur.includeTrackingInPrompts) {
+            cur.userClips.mapIndexedNotNull { idx, clip ->
+                cur.userClipTrackingReports[clip.id]?.copy(clipIndex = idx)
+            }
+        } else {
+            emptyList()
+        }
         val pack = ExternalStudioScriptHelper.buildAiStudioWebPack(
             userPrompt = cur.extraNotes.trim(),
             clips = cur.userClips,
@@ -943,9 +1179,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             refSceneCuts = cur.refSceneCuts,
             customAudioName = cur.customAudioName,
             customAudioDurationSec = cur.customAudioDurationSec,
-            customAudioBeats = cur.customAudioBeats
+            customAudioBeats = cur.customAudioBeats,
+            refTracking = refTrack,
+            userClipTracking = clipTrackings
         )
-        appendLog("Built AI Studio Web Prompt Pack (${cur.userClips.size} aligned clip(s), refAudio=${cur.refFile != null}).")
+        appendLog("Built AI Studio Web Prompt Pack (${cur.userClips.size} aligned clip(s), refAudio=${cur.refFile != null}, refTracked=${refTrack != null}, clipTracked=${clipTrackings.size}).")
         return pack
     }
 
@@ -1107,6 +1345,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val cur = _uiState.value
                 val hasRef = cur.refAnalysis != null
+                val refTrack = if (cur.includeTrackingInPrompts) cur.refTrackingReport else null
+                val clipTrackings = if (cur.includeTrackingInPrompts) {
+                    cur.userClips.mapIndexedNotNull { idx, clip ->
+                        cur.userClipTrackingReports[clip.id]?.copy(clipIndex = idx)
+                    }
+                } else {
+                    emptyList()
+                }
                 val stage2Prompt = if (hasRef && cur.refAnalysis != null) {
                     StagePromptFactory.buildStage2WithRefPrompt(
                         extraNotes = extraNotes,
@@ -1115,7 +1361,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         beats = cur.refBeats,
                         toolsCode = cur.toolsCode,
                         clips = cur.userClips,
-                        customAudioBeats = cur.customAudioBeats
+                        customAudioBeats = cur.customAudioBeats,
+                        refTracking = refTrack,
+                        userClipTracking = clipTrackings
                     )
                 } else {
                     StagePromptFactory.buildStage2NoRefPrompt(
@@ -1123,7 +1371,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         clips = cur.userClips,
                         customAudioName = cur.customAudioName,
                         customAudioDurationSec = cur.customAudioDurationSec,
-                        customAudioBeats = cur.customAudioBeats
+                        customAudioBeats = cur.customAudioBeats,
+                        userClipTracking = clipTrackings
                     )
                 }
 
@@ -2294,6 +2543,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         activeStageJob?.cancel()
+        trackingJob?.cancel()
         seekJob?.cancel()
         previewProxyJob?.cancel()
         exportJob?.cancel()
