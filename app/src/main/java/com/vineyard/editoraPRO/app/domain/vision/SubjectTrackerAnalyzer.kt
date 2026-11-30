@@ -191,7 +191,7 @@ class SubjectTrackerAnalyzer(
                     timeSec = tSec.toFloat(),
                     maxEdge = 480,
                     exact = false
-                )
+                ) ?: continue
                 val alignedBmp = createCoverAlignedBitmap(rawBmp, alignW, alignH)
                 if (alignedBmp !== rawBmp && !rawBmp.isRecycled) rawBmp.recycle()
 
@@ -214,7 +214,7 @@ class SubjectTrackerAnalyzer(
 
                 samples.add(
                     SampleFrame(
-                        index = idx,
+                        index = samples.size,
                         t = tSec,
                         shotId = curShotId,
                         rgb36x64 = rgb,
@@ -332,19 +332,23 @@ class SubjectTrackerAnalyzer(
         return times.sorted()
     }
 
-    private fun detectOnAlignedFrame(
+    private suspend fun detectOnAlignedFrame(
         alignedBmp: Bitmap,
         allowMediaPipeFallback: Boolean,
         allowZeroClickSamFallback: Boolean
     ): List<RawDetection> {
         val boxes = smartSegmenter.detectBoxes(alignedBmp)
         val filtered = boxes.mapNotNull { b ->
-            if (b.score < 0.18f) return@mapNotNull null
-            if (b.width > 0.92f && b.height > 0.92f) return@mapNotNull null
-            val x = b.x.coerceIn(0f, 0.98f)
-            val y = b.y.coerceIn(0f, 0.98f)
-            val w = b.width.coerceIn(0.03f, 1f - x)
-            val h = b.height.coerceIn(0.03f, 1f - y)
+            if (b.score < 0.18f || b.box.size < 4) return@mapNotNull null
+            val bx = b.box[0]
+            val by = b.box[1]
+            val bw = b.box[2]
+            val bh = b.box[3]
+            if (bw > 0.92f && bh > 0.92f) return@mapNotNull null
+            val x = bx.coerceIn(0f, 0.98f)
+            val y = by.coerceIn(0f, 0.98f)
+            val w = bw.coerceIn(0.03f, 1f - x)
+            val h = bh.coerceIn(0.03f, 1f - y)
             RawDetection(
                 label = b.label.ifBlank { "subject" }.lowercase(Locale.US),
                 cx = (x + w * 0.5f).coerceIn(0.01f, 0.99f),
@@ -364,51 +368,47 @@ class SubjectTrackerAnalyzer(
 
         if (allowMediaPipeFallback) {
             val mpMask = smartSegmenter.getMediaPipeMask(alignedBmp, 96, 96)
-            if (mpMask != null) {
-                val mpBox = extractBoundingBoxFromMask(mpMask, 96, 96, threshold = 0.50f)
-                if (mpBox != null) {
-                    return listOf(
-                        RawDetection(
-                            label = "person",
-                            cx = mpBox[0],
-                            cy = mpBox[1],
-                            x = mpBox[2],
-                            y = mpBox[3],
-                            w = mpBox[4],
-                            h = mpBox[5],
-                            score = 0.65f,
-                            source = "mp"
-                        )
+            val mpBox = extractBoundingBoxFromMask(mpMask.data, mpMask.width, mpMask.height, threshold = 0.50f)
+            if (mpBox != null) {
+                return listOf(
+                    RawDetection(
+                        label = "person",
+                        cx = mpBox[0],
+                        cy = mpBox[1],
+                        x = mpBox[2],
+                        y = mpBox[3],
+                        w = mpBox[4],
+                        h = mpBox[5],
+                        score = 0.65f,
+                        source = "mp"
                     )
-                }
+                )
             }
         }
 
         if (allowZeroClickSamFallback) {
             val samMask = smartSegmenter.getSamMask(alignedBmp, 96, 96, SamPromptOptions())
-            if (samMask != null) {
-                val samBox = extractBoundingBoxFromMask(samMask, 96, 96, threshold = 0.50f)
-                if (samBox != null) {
-                    return listOf(
-                        RawDetection(
-                            label = "subject",
-                            cx = samBox[0],
-                            cy = samBox[1],
-                            x = samBox[2],
-                            y = samBox[3],
-                            w = samBox[4],
-                            h = samBox[5],
-                            score = 0.55f,
-                            source = "sam"
-                        )
+            val samBox = extractBoundingBoxFromMask(samMask.data, samMask.width, samMask.height, threshold = 0.50f)
+            if (samBox != null) {
+                return listOf(
+                    RawDetection(
+                        label = "subject",
+                        cx = samBox[0],
+                        cy = samBox[1],
+                        x = samBox[2],
+                        y = samBox[3],
+                        w = samBox[4],
+                        h = samBox[5],
+                        score = 0.55f,
+                        source = "sam"
                     )
-                }
+                )
             }
         }
         return emptyList()
     }
 
-    private fun recoverEmptyShotViaZeroClickSam(
+    private suspend fun recoverEmptyShotViaZeroClickSam(
         retriever: MediaMetadataRetriever,
         safeDur: Float,
         alignW: Int,
@@ -423,18 +423,18 @@ class SubjectTrackerAnalyzer(
             timeSec = midSample.t.toFloat(),
             maxEdge = 480,
             exact = false
-        )
+        ) ?: return null
         val alignedBmp = createCoverAlignedBitmap(rawBmp, alignW, alignH)
         if (alignedBmp !== rawBmp && !rawBmp.isRecycled) rawBmp.recycle()
 
         return try {
             val prompt = if (candPoint != null) {
-                SamPromptOptions(points = listOf(SamPoint(candPoint.first, candPoint.second, label = 1)))
+                SamPromptOptions(points = listOf(SamPointPrompt(candPoint.first, candPoint.second, label = 1)))
             } else {
                 SamPromptOptions()
             }
-            val mask = smartSegmenter.getSamMask(alignedBmp, 96, 96, prompt) ?: return null
-            val box = extractBoundingBoxFromMask(mask, 96, 96, threshold = 0.50f) ?: return null
+            val mask = smartSegmenter.getSamMask(alignedBmp, 96, 96, prompt)
+            val box = extractBoundingBoxFromMask(mask.data, mask.width, mask.height, threshold = 0.50f) ?: return null
             RawDetection(
                 label = "subject",
                 cx = box[0],
