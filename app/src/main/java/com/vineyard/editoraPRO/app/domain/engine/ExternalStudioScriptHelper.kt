@@ -1,7 +1,9 @@
 package com.vineyard.editoraPRO.app.domain.engine
 
 import com.vineyard.editoraPRO.app.data.model.ClipAsset
+import com.vineyard.editoraPRO.app.data.model.ClipTrackingReport
 import com.vineyard.editoraPRO.app.data.model.Stage2PlanResult
+import com.vineyard.editoraPRO.app.data.model.TrackingExportFormatter
 import com.vineyard.editoraPRO.app.data.remote.GeminiClient
 import com.vineyard.editoraPRO.app.data.remote.GeminiPrompts
 import com.vineyard.editoraPRO.app.ui.StagePromptFactory
@@ -30,7 +32,9 @@ object ExternalStudioScriptHelper {
         refSceneCuts: List<Double>,
         customAudioName: String,
         customAudioDurationSec: Float,
-        customAudioBeats: List<Double>
+        customAudioBeats: List<Double>,
+        refTracking: ClipTrackingReport? = null,
+        userClipTracking: List<ClipTrackingReport> = emptyList()
     ): String {
         val clipManifest = if (clips.isEmpty()) {
             "No user media clips pre-loaded in app (if you upload files directly in AI Studio Web, map clipIndex 0..N in exact order)."
@@ -61,7 +65,25 @@ object ExternalStudioScriptHelper {
             "AUDIO HANDLING: If I loaded Reference Video or Custom Audio in the app, the app automatically supplies that audio track. Only call `runtime.extractAudio(clips[idx])` + `runtime.setAudioBuffer(...)` in `init(clips)` if `hasAudio === true` on a user clip AND my prompt wants that clip's audio."
         }
 
-        return listOf(
+        val hasTracking = refTracking != null || userClipTracking.isNotEmpty()
+        val trackingLines = if (hasTracking) {
+            val bundleText = TrackingExportFormatter.formatTrackingBundle(refTracking, userClipTracking)
+            listOf(
+                "",
+                "PRE-VERIFIED ON-DEVICE OBJECT & MOTION TRACKING DATA (ZERO-CLICK TELEMETRY):",
+                "- Coordinates `(cx, cy, x, y, w, h)` are normalized `[0..1]` in screen top-left origin (`y=0` top, `y=1` bottom), aligned to target canvas cover-crop; `shotId` marks hard scene cuts (`gridCell` shows spatial grid cell e.g. `B2`).",
+                "- CRITICAL TRACKING RULES WHEN THIS DATA IS PRESENT:",
+                "  1) Embed the verified `shots` and `tracks` keyframe array directly as a constant in your JS code — DO NOT waste startup time scanning frames with `runtime.detectBoxes(...)` in `init(clips)`!",
+                "  2) Interpolate `(cx, cy, x, y, w, h)` ONLY between adjacent keyframes sharing the SAME `shotId` — snap immediately on `shotId` changes so effects/portals never lag behind or smear across cuts!",
+                "  3) When calling `runtime.segmentSam(src, w, h, prompt, opts)`, pass `{ boxes: [{ x, y, width: w, height: h }], points: [{ x: cx, y: cy, label: 1 }] }` from the interpolated tracking state (key SAM cache by `shotId + timeWindow` so masks never leak across cuts).",
+                "  4) In GLSL shaders (`v_uv.y = 1` top, `0` bottom), convert screen `cy` using `glY = 1.0 - cy`.",
+                bundleText
+            )
+        } else {
+            emptyList()
+        }
+
+        return (listOf(
             "You are an expert AI Video Editor, WebGL2/OpenGL ES 3.0 Shader Engineer & Real-Time Canvas2D Director generating a runnable script for my Android app (EditoraPRO / QuickJS Engine).",
             "",
             "USER PROMPT / EDIT INSTRUCTIONS (HIGHEST PRIORITY):",
@@ -72,7 +94,8 @@ object ExternalStudioScriptHelper {
             "JSON clipSummaries: $clipSummariesJson",
             "",
             refBlock,
-            audioBlock,
+            audioBlock
+        ) + trackingLines + listOf(
             "",
             GeminiPrompts.RUNTIME_DOC_STRING,
             "",
@@ -97,7 +120,7 @@ object ExternalStudioScriptHelper {
             "}",
             "===CODE_RESULT===",
             "// Pure executable JavaScript defining async function init(clips) and async function renderFrame(ctx, width, height, t, duration, clips)"
-        ).joinToString("\n")
+        )).joinToString("\n")
     }
 
     fun parseExternalScript(rawText: String, geminiClient: GeminiClient): ParsedExternalScript {
