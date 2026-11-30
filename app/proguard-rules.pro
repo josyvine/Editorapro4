@@ -70,3 +70,7 @@
 # ==========================================
 
 -keep class com.vineyard.editoraPRO.app.security.SecurityGuard { *; }
+-keep class com.vineyard.editoraPRO.app.security.NativeBridge { *; }
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
