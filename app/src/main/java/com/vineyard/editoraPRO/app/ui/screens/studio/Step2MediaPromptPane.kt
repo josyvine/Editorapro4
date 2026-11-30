@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -38,8 +39,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,8 +92,15 @@ fun Step2MediaPromptPane(
     onExternalScriptChanged: (String) -> Unit = {},
     onRunExternalScript: (String) -> Unit = {},
     onShowToast: (String) -> Unit = {},
+    onAnalyzeClipsTracking: () -> Unit = {},
+    onCancelTracking: () -> Unit = {},
+    onToggleIncludeTracking: (Boolean) -> Unit = {},
+    onGetTrackingExportText: () -> String = { "" },
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
     val pickMediaLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
@@ -106,10 +117,33 @@ fun Step2MediaPromptPane(
         }
     }
 
+    val saveTrackingLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { destUri ->
+        if (destUri != null) {
+            runCatching {
+                val txt = onGetTrackingExportText()
+                if (txt.isNotBlank()) {
+                    context.contentResolver.openOutputStream(destUri)?.use { out ->
+                        out.write(txt.toByteArray(Charsets.UTF_8))
+                    }
+                    onShowToast("Tracking coordinates saved!")
+                }
+            }.onFailure { err ->
+                onShowToast("Save failed: ${err.message}")
+            }
+        }
+    }
+
     val hasRef = state.refAnalysis != null
     val isRunning = state.stage2Monitor.status == ProcessStatus.RUNNING
     val canBuild = !isRunning && (state.userClips.isNotEmpty() || state.extraNotes.trim().isNotEmpty())
     val subStep = state.step2SubStep.coerceIn(1, 2)
+    val isClipsTrackingRunning = state.isAnalyzingTracking && state.trackingTargetLabel == "clips"
+    val trackedReports = state.userClips.mapIndexedNotNull { idx, clip ->
+        state.userClipTrackingReports[clip.id]?.let { idx to it }
+    }
+    val hasAnyTracking = state.refTrackingReport != null || trackedReports.isNotEmpty()
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -211,6 +245,121 @@ fun Step2MediaPromptPane(
                                 }
                                 repeat(3 - rowItems.size) {
                                     Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+
+                    // Optional On-Device Zero-Click Object & Motion Tracking Card (No API)
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = EditoraSurface2,
+                        border = BorderStroke(1.dp, EditoraBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Auto Object Tracking (Optional • No API)",
+                                    color = EditoraTextPrimary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                StatusPill(
+                                    text = if (trackedReports.isNotEmpty()) {
+                                        "${trackedReports.size}/${state.userClips.size} tracked"
+                                    } else {
+                                        "Optional"
+                                    },
+                                    tone = if (trackedReports.isNotEmpty()) PillTone.READY else PillTone.NEUTRAL
+                                )
+                            }
+
+                            if (trackedReports.isEmpty()) {
+                                Text(
+                                    text = "Zero-click local scan extracts shot cuts & subject coordinates (`cx, cy, x, y, w, h`) so AI Studio Web never drifts off moving subjects.",
+                                    color = EditoraTextMuted,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp
+                                )
+                            } else {
+                                trackedReports.forEach { (idx, rep) ->
+                                    Text(
+                                        text = "#$idx: ${rep.summaryLine}",
+                                        color = EditoraSuccessGreen,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            if (isClipsTrackingRunning) {
+                                LinearProgressIndicator(
+                                    progress = { state.trackingProgress.coerceIn(0f, 1f) },
+                                    color = EditoraAccentCyan,
+                                    trackColor = EditoraBorder,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                )
+                                Text(
+                                    text = state.trackingStatusText,
+                                    color = EditoraAccentCyan,
+                                    fontSize = 11.sp
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                EditoraButton(
+                                    text = if (trackedReports.size == state.userClips.size) "Re-Track Clips" else "Track Objects (No API)",
+                                    onClick = onAnalyzeClipsTracking,
+                                    tone = EditoraButtonTone.SECONDARY,
+                                    enabled = !state.isAnalyzingTracking && !isRunning,
+                                    testTag = "track_clips_button",
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isClipsTrackingRunning) {
+                                    EditoraButton(
+                                        text = "Cancel",
+                                        onClick = onCancelTracking,
+                                        tone = EditoraButtonTone.DANGER,
+                                        testTag = "cancel_clips_track_button"
+                                    )
+                                } else if (trackedReports.isNotEmpty() || state.refTrackingReport != null) {
+                                    EditoraButton(
+                                        text = "Copy",
+                                        onClick = {
+                                            val txt = onGetTrackingExportText()
+                                            if (txt.isNotBlank()) {
+                                                clipboard.setText(AnnotatedString(txt))
+                                                onShowToast("Tracking coordinates copied!")
+                                            }
+                                        },
+                                        tone = EditoraButtonTone.SECONDARY,
+                                        testTag = "copy_clips_track_button"
+                                    )
+                                    EditoraButton(
+                                        text = "Download",
+                                        onClick = {
+                                            saveTrackingLauncher.launch("editora-clips-tracking.txt")
+                                        },
+                                        tone = EditoraButtonTone.SECONDARY,
+                                        testTag = "download_clips_track_button"
+                                    )
                                 }
                             }
                         }
@@ -332,6 +481,15 @@ fun Step2MediaPromptPane(
                     testTag = "auto_visual_qa_toggle"
                 )
 
+                if (hasAnyTracking) {
+                    ToggleSettingRow(
+                        label = "Attach Object Tracking Data to Prompts",
+                        checked = state.includeTrackingInPrompts,
+                        onCheckedChange = onToggleIncludeTracking,
+                        testTag = "include_tracking_toggle"
+                    )
+                }
+
                 EditoraTextField(
                     value = state.extraNotes,
                     onValueChange = onExtraNotesChanged,
@@ -376,6 +534,8 @@ fun Step2MediaPromptPane(
                 isBusy = isRunning,
                 hasRefAudio = state.refFile != null,
                 refName = state.refName,
+                hasTrackingData = state.includeTrackingInPrompts && hasAnyTracking,
+                trackingSummaryText = buildTrackingBadgeText(state),
                 onBuildPromptPack = onBuildExternalPrompt,
                 onScriptChanged = onExternalScriptChanged,
                 onRunOffline = { onRunExternalScript(state.externalScriptInput) },
@@ -402,6 +562,18 @@ fun Step2MediaPromptPane(
                 )
             }
         }
+    }
+}
+
+private fun buildTrackingBadgeText(state: AppState): String {
+    if (!state.includeTrackingInPrompts) return "Tracking: Off"
+    val refTracked = state.refTrackingReport != null
+    val clipTrackedCount = state.userClips.count { state.userClipTrackingReports.containsKey(it.id) }
+    return when {
+        refTracked && clipTrackedCount > 0 -> "Tracking: Ref + $clipTrackedCount clip(s)"
+        clipTrackedCount > 0 -> "Tracking: $clipTrackedCount/${state.userClips.size} clip(s)"
+        refTracked -> "Tracking: Ref Ready"
+        else -> ""
     }
 }
 
