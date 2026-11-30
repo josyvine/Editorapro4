@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,8 +43,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -52,18 +56,19 @@ import com.vineyard.editoraPRO.app.data.model.AppState
 import com.vineyard.editoraPRO.app.data.model.ProcessStatus
 import com.vineyard.editoraPRO.app.data.model.ReferenceSourceType
 import com.vineyard.editoraPRO.app.ui.components.CardStepHeader
+import com.vineyard.editoraPRO.app.ui.components.DashedUploadBox
 import com.vineyard.editoraPRO.app.ui.components.EditoraButton
 import com.vineyard.editoraPRO.app.ui.components.EditoraButtonTone
 import com.vineyard.editoraPRO.app.ui.components.EditoraCard
 import com.vineyard.editoraPRO.app.ui.components.EditoraTextField
 import com.vineyard.editoraPRO.app.ui.components.ExoVideoPreview
-import com.vineyard.editoraPRO.app.ui.components.DashedUploadBox
 import com.vineyard.editoraPRO.app.ui.components.LiveProcessMonitor
 import com.vineyard.editoraPRO.app.ui.components.OrDivider
 import com.vineyard.editoraPRO.app.ui.components.PillTone
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBorder
 import com.vineyard.editoraPRO.app.ui.theme.EditoraCodeBg
+import com.vineyard.editoraPRO.app.ui.theme.EditoraSuccess
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
 import java.util.Locale
@@ -78,9 +83,14 @@ fun Step1ReferencePane(
     onCancelStage1: () -> Unit,
     onNextStep: () -> Unit,
     onNavigateToSettings: () -> Unit,
+    onAnalyzeRefTracking: () -> Unit = {},
+    onCancelTracking: () -> Unit = {},
+    onGetRefTrackingText: () -> String = { "" },
+    onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var youtubeInput by remember { mutableStateOf(state.refYoutubeUrl) }
 
     LaunchedEffect(state.refYoutubeUrl) {
@@ -96,6 +106,24 @@ fun Step1ReferencePane(
     ) { uri ->
         if (uri != null) {
             onLoadReferenceVideo(uri)
+        }
+    }
+
+    val saveTrackingLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { destUri ->
+        if (destUri != null) {
+            runCatching {
+                val txt = onGetRefTrackingText()
+                if (txt.isNotBlank()) {
+                    context.contentResolver.openOutputStream(destUri)?.use { out ->
+                        out.write(txt.toByteArray(Charsets.UTF_8))
+                    }
+                    onShowToast("Reference tracking saved!")
+                }
+            }.onFailure { err ->
+                onShowToast("Save failed: ${err.message}")
+            }
         }
     }
 
@@ -115,6 +143,7 @@ fun Step1ReferencePane(
     }
 
     val isRunning = state.stage1Monitor.status == ProcessStatus.RUNNING
+    val isRefTrackingRunning = state.isAnalyzingTracking && state.trackingTargetLabel == "reference"
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -305,6 +334,97 @@ fun Step1ReferencePane(
                                 tone = EditoraButtonTone.DANGER,
                                 testTag = "cancel_stage1_button"
                             )
+                        }
+                    }
+
+                    // Optional On-Device Zero-Click Tracking Card (No API) for local reference videos
+                    if (state.refSourceType == ReferenceSourceType.FILE && state.refFile != null) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = EditoraCodeBg,
+                            border = BorderStroke(1.dp, EditoraBorder)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Object & Motion Coordinates (Optional • No API)",
+                                    color = EditoraTextPrimary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = state.refTrackingReport?.summaryLine
+                                        ?: "Auto-extracts shot cuts & subject grid coordinates locally to copy/paste into AI Studio Web.",
+                                    color = if (state.refTrackingReport != null) EditoraSuccess else EditoraTextMuted,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp
+                                )
+
+                                if (isRefTrackingRunning) {
+                                    LinearProgressIndicator(
+                                        progress = { state.trackingProgress.coerceIn(0f, 1f) },
+                                        color = EditoraAccentCyan,
+                                        trackColor = EditoraBorder,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                    )
+                                    Text(
+                                        text = state.trackingStatusText,
+                                        color = EditoraAccentCyan,
+                                        fontSize = 11.sp
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    EditoraButton(
+                                        text = if (state.refTrackingReport != null) "Re-Track Ref" else "Track Objects (No API)",
+                                        onClick = onAnalyzeRefTracking,
+                                        tone = EditoraButtonTone.SECONDARY,
+                                        enabled = !state.isAnalyzingTracking && !isRunning,
+                                        testTag = "track_ref_button",
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (isRefTrackingRunning) {
+                                        EditoraButton(
+                                            text = "Cancel",
+                                            onClick = onCancelTracking,
+                                            tone = EditoraButtonTone.DANGER,
+                                            testTag = "cancel_ref_track_button"
+                                        )
+                                    } else if (state.refTrackingReport != null) {
+                                        EditoraButton(
+                                            text = "Copy",
+                                            onClick = {
+                                                val txt = onGetRefTrackingText()
+                                                if (txt.isNotBlank()) {
+                                                    clipboard.setText(AnnotatedString(txt))
+                                                    onShowToast("Reference tracking data copied!")
+                                                }
+                                            },
+                                            tone = EditoraButtonTone.SECONDARY,
+                                            testTag = "copy_ref_track_button"
+                                        )
+                                        EditoraButton(
+                                            text = "Download",
+                                            onClick = {
+                                                saveTrackingLauncher.launch("editora-ref-tracking.txt")
+                                            },
+                                            tone = EditoraButtonTone.SECONDARY,
+                                            testTag = "download_ref_track_button"
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
