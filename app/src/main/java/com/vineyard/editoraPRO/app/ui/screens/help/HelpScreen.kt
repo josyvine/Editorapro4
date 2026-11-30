@@ -53,11 +53,9 @@ import androidx.compose.ui.unit.sp
 import com.vineyard.Editpro.app.BuildConfig
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBorder
-import com.vineyard.editoraPRO.app.ui.theme.EditoraCard
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
-import com.vineyard.editoraPRO.app.ui.theme.EditoraTextSecondary
 
 private data class HelpGuideSection(
     val id: String,
@@ -226,7 +224,7 @@ fun HelpScreen(
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = "Purpose, step-by-step usage & support",
-                        color = EditoraTextSecondary,
+                        color = EditoraTextMuted,
                         fontSize = 12.sp
                     )
                 }
@@ -275,7 +273,7 @@ fun HelpScreen(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp)),
                 shape = RoundedCornerShape(14.dp),
-                color = EditoraCard,
+                color = EditoraSurface,
                 border = BorderStroke(
                     width = 1.dp,
                     color = if (isExpanded) EditoraAccentCyan.copy(alpha = 0.45f) else EditoraBorder
@@ -294,7 +292,7 @@ fun HelpScreen(
                         Icon(
                             imageVector = section.icon,
                             contentDescription = null,
-                            tint = if (isExpanded) EditoraAccentCyan else EditoraTextSecondary,
+                            tint = if (isExpanded) EditoraAccentCyan else EditoraTextMuted,
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(12.dp))
@@ -349,7 +347,7 @@ fun HelpScreen(
                                     )
                                     Text(
                                         text = bullet,
-                                        color = EditoraTextSecondary,
+                                        color = EditoraTextMuted,
                                         fontSize = 13.sp,
                                         lineHeight = 19.sp
                                     )
@@ -392,7 +390,7 @@ fun HelpScreen(
 
                 Text(
                     text = "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
-                    color = EditoraTextSecondary,
+                    color = EditoraTextMuted,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium
                 )
@@ -435,7 +433,7 @@ fun HelpScreen(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp)),
             shape = RoundedCornerShape(14.dp),
-            color = EditoraCard,
+            color = EditoraSurface,
             border = BorderStroke(1.dp, EditoraBorder)
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
