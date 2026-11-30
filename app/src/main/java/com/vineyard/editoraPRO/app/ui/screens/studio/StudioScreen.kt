@@ -87,6 +87,12 @@ fun StudioScreen(
     onAddMaskPin: (Float, Float) -> Unit = { _, _ -> },
     onUndoMaskPin: () -> Unit = {},
     onClearMaskPins: () -> Unit = {},
+    onAnalyzeRefTracking: () -> Unit = {},
+    onAnalyzeClipsTracking: () -> Unit = {},
+    onCancelTracking: () -> Unit = {},
+    onToggleIncludeTracking: (Boolean) -> Unit = {},
+    onGetRefTrackingText: () -> String = { "" },
+    onGetTrackingExportText: () -> String = { "" },
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -110,7 +116,11 @@ fun StudioScreen(
                 onClearReference = onClearReference,
                 onCancelStage1 = onCancelStage1,
                 onNextStep = { onSelectWizardStep(2) },
-                onNavigateToSettings = onNavigateToSettings
+                onNavigateToSettings = onNavigateToSettings,
+                onAnalyzeRefTracking = onAnalyzeRefTracking,
+                onCancelTracking = onCancelTracking,
+                onGetRefTrackingText = onGetRefTrackingText,
+                onShowToast = onShowToast
             )
             2 -> Step2MediaPromptPane(
                 state = state,
@@ -132,7 +142,11 @@ fun StudioScreen(
                 onBuildExternalPrompt = onBuildExternalPrompt,
                 onExternalScriptChanged = onExternalScriptChanged,
                 onRunExternalScript = onRunExternalScript,
-                onShowToast = onShowToast
+                onShowToast = onShowToast,
+                onAnalyzeClipsTracking = onAnalyzeClipsTracking,
+                onCancelTracking = onCancelTracking,
+                onToggleIncludeTracking = onToggleIncludeTracking,
+                onGetTrackingExportText = onGetTrackingExportText
             )
             else -> Step3ExportPane(
                 state = state,
