@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Videocam
@@ -53,7 +54,8 @@ private data class NavTabItem(
 private val NAV_ITEMS = listOf(
     NavTabItem(MainTab.STUDIO, "Studio", Icons.Outlined.Videocam, "nav_tab_studio"),
     NavTabItem(MainTab.AI_LOGIC, "AI Logic", Icons.Outlined.Code, "nav_tab_ai_logic"),
-    NavTabItem(MainTab.SETTINGS, "Settings", Icons.Outlined.Settings, "nav_tab_settings")
+    NavTabItem(MainTab.SETTINGS, "Settings", Icons.Outlined.Settings, "nav_tab_settings"),
+    NavTabItem(MainTab.HELP, "Help", Icons.AutoMirrored.Outlined.HelpOutline, "nav_tab_help")
 )
 
 @Composable
