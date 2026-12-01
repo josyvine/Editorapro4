@@ -6,6 +6,7 @@ import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.os.SystemClock
@@ -51,7 +52,7 @@ data class MaskResult(
 
 /**
  * 5-Model Cooperative Vision Engine:
- * - Tier 1 (Fast All-People MediaPipe): deeplab_v3.tflite (class 15) + selfie_multiclass_256x256.tflite (1 - class 0) fused via max().
+ * - Tier 1 (Fast All-People MediaPipe): deeplab_v3.tflite (class 15) + selfie_multiclass_256x256.tflite (1 - class 0) with selfie-prioritized fusion.
  * - Tier 2 (Zero-Click Detection & Promptable HD Cutout): efficientdet_lite0.tflite + edge_sam_3x_encoder.onnx + edge_sam_3x_decoder.onnx.
  * - Interactive Mask Refiner: Bidirectional tracking + EdgeSAM point prompt injection + local color-aware circle snapping.
  */
@@ -82,7 +83,7 @@ class SmartSegmenter(
     private var samEmptyMaskInput: FloatArray? = null
     private val samScalePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val samSrcRect = Rect()
-    private val samDstRect1024 = Rect(0, 0, 1024, 1024)
+    private val samDstValidRect1024 = Rect()
 
     private fun assetExists(name: String): Boolean = runCatching {
         appContext.assets.open(name).use { true }
@@ -260,6 +261,7 @@ class SmartSegmenter(
 
     /**
      * Tier 1: Dual MediaPipe human segmentation (DeepLab-v3 class 15 + Selfie Multiclass inverted class 0).
+     * Uses selfie-prioritized fusion to prevent DeepLab dark-shadow wall bleed while keeping full-body leg support.
      */
     suspend fun getMediaPipeMask(
         source: Bitmap,
@@ -303,8 +305,8 @@ class SmartSegmenter(
 
             val startMs = SystemClock.elapsedRealtime()
             val mpImage = BitmapImageBuilder(workBmp).build()
-            val fused = FloatArray(w * h)
-            var anyMask = false
+            var dlMask: FloatArray? = null
+            var mcMask: FloatArray? = null
 
             try {
                 val dl = deepLabSegmenter
@@ -318,11 +320,7 @@ class SmartSegmenter(
                             .asFloatBuffer()
                         val raw = FloatArray(buf.remaining())
                         buf.get(raw)
-                        val resized = resizeMaskBilinear(raw, personMp.width, personMp.height, w, h)
-                        for (i in fused.indices) {
-                            fused[i] = max(fused[i], resized[i].coerceIn(0f, 1f))
-                        }
-                        anyMask = true
+                        dlMask = resizeMaskBilinear(raw, personMp.width, personMp.height, w, h)
                     }
                 }
 
@@ -337,16 +335,33 @@ class SmartSegmenter(
                             .asFloatBuffer()
                         val raw = FloatArray(buf.remaining())
                         buf.get(raw)
-                        val resized = resizeMaskBilinear(raw, bgMp.width, bgMp.height, w, h)
-                        for (i in fused.indices) {
-                            val fgConf = (1.0f - resized[i]).coerceIn(0f, 1f)
-                            fused[i] = max(fused[i], fgConf)
+                        val bgResized = resizeMaskBilinear(raw, bgMp.width, bgMp.height, w, h)
+                        for (i in bgResized.indices) {
+                            bgResized[i] = (1.0f - bgResized[i]).coerceIn(0f, 1f)
                         }
-                        anyMask = true
+                        mcMask = bgResized
                     }
                 }
             } finally {
                 mpImage.close()
+            }
+
+            val fused = FloatArray(w * h)
+            val anyMask = dlMask != null || mcMask != null
+            if (dlMask != null && mcMask != null) {
+                for (i in fused.indices) {
+                    val d = dlMask[i].coerceIn(0f, 1f)
+                    val m = mcMask[i].coerceIn(0f, 1f)
+                    fused[i] = when {
+                        m >= 0.35f -> (0.25f * d + 0.75f * m).coerceIn(0f, 1f)
+                        d >= 0.88f -> (0.55f * d + 0.45f * m).coerceIn(0f, 1f)
+                        else -> (0.20f * d + 0.80f * m).coerceIn(0f, 1f)
+                    }
+                }
+            } else if (mcMask != null) {
+                for (i in fused.indices) fused[i] = mcMask[i].coerceIn(0f, 1f)
+            } else if (dlMask != null) {
+                for (i in fused.indices) fused[i] = dlMask[i].coerceIn(0f, 1f)
             }
 
             val elapsed = SystemClock.elapsedRealtime() - startMs
@@ -416,7 +431,8 @@ class SmartSegmenter(
     }
 
     /**
-     * Tier 2 Step 2 & 3: EdgeSAM ONNX Encoder + Decoder (with automatic pin tracking and local refinement).
+     * Tier 2 Step 2 & 3: EdgeSAM ONNX Encoder + Decoder (aspect-preserving ResizeLongestSide(1024),
+     * multi-part human prompting, whole-object mask ranking, and pin tracking).
      */
     suspend fun getSamMask(
         source: Bitmap,
@@ -454,21 +470,25 @@ class SmartSegmenter(
                 }
                 primaryPersonBox = best
                 if (best != null && best.box.size >= 4) {
-                    val cx = (best.box[0] + best.box[2] * 0.5f).coerceIn(0f, 1f)
-                    val cy = (best.box[1] + best.box[3] * 0.5f).coerceIn(0f, 1f)
-                    SamPromptOptions(
-                        boxes = listOf(best.box),
-                        points = listOf(SamPointPrompt(cx, cy, 1))
-                    )
+                    if (best.label.equals("person", ignoreCase = true)) {
+                        deriveMultiPointPersonPrompt(workBmp, best.box)
+                    } else {
+                        val cx = (best.box[0] + best.box[2] * 0.5f).coerceIn(0f, 1f)
+                        val cy = (best.box[1] + best.box[3] * 0.5f).coerceIn(0f, 1f)
+                        SamPromptOptions(
+                            boxes = listOf(best.box),
+                            points = listOf(SamPointPrompt(cx, cy, 1))
+                        )
+                    }
                 } else {
                     deriveAutoPromptFromMask(workBmp)
                 }
             } else {
-                if (promptOpts.boxes.isNotEmpty() && promptOpts.boxes[0].size >= 4) {
-                    val b = promptOpts.boxes[0]
-                    primaryPersonBox = DetectedBox("person", 0.9f, b)
+                val mapped = mapPromptsToCover(promptOpts, source.width, source.height, w, h)
+                if (mapped.boxes.isNotEmpty() && mapped.boxes[0].size >= 4) {
+                    primaryPersonBox = DetectedBox("person", 0.9f, mapped.boxes[0])
                 }
-                mapPromptsToCover(promptOpts, source.width, source.height, w, h)
+                mapped
             }
 
             // 1. Resolve bidirectional tracked pins for current frame timestamp tSec
@@ -516,6 +536,12 @@ class SmartSegmenter(
                     return@withLock MaskResult(w, h, FloatArray(w * h))
                 }
 
+                // Aspect-preserving ResizeLongestSide(1024) + zero-padded tensor dimensions
+                val maxSide = max(workBmp.width, workBmp.height).coerceAtLeast(1)
+                val scale1024 = 1024f / maxSide.toFloat()
+                val validW1024 = (workBmp.width * scale1024).roundToInt().coerceIn(1, 1024)
+                val validH1024 = (workBmp.height * scale1024).roundToInt().coerceIn(1, 1024)
+
                 // 3. Run or reuse 1024x1024 EdgeSAM encoder embedding from multi-frame cache
                 val embData: FloatArray
                 val embShape: LongArray
@@ -531,8 +557,10 @@ class SmartSegmenter(
                             samScaled1024Canvas = Canvas(it)
                         }
                     val canvas1024 = samScaled1024Canvas ?: Canvas(bmp1024).also { samScaled1024Canvas = it }
+                    canvas1024.drawColor(Color.BLACK)
                     samSrcRect.set(0, 0, workBmp.width, workBmp.height)
-                    canvas1024.drawBitmap(workBmp, samSrcRect, samDstRect1024, samScalePaint)
+                    samDstValidRect1024.set(0, 0, validW1024, validH1024)
+                    canvas1024.drawBitmap(workBmp, samSrcRect, samDstValidRect1024, samScalePaint)
 
                     val plane = 1024 * 1024
                     val pixels = samPixels1024 ?: IntArray(plane).also { samPixels1024 = it }
@@ -542,14 +570,33 @@ class SmartSegmenter(
                     val invR = 1f / 58.395f
                     val invG = 1f / 57.12f
                     val invB = 1f / 57.375f
-                    for (i in 0 until plane) {
-                        val px = pixels[i]
-                        val r = ((px shr 16) and 0xFF).toFloat()
-                        val g = ((px shr 8) and 0xFF).toFloat()
-                        val b = (px and 0xFF).toFloat()
-                        tensorData[i] = (r - 123.675f) * invR
-                        tensorData[plane + i] = (g - 116.28f) * invG
-                        tensorData[2 * plane + i] = (b - 103.53f) * invB
+                    for (py in 0 until 1024) {
+                        val row = py * 1024
+                        if (py >= validH1024) {
+                            for (pxIdx in 0 until 1024) {
+                                val i = row + pxIdx
+                                tensorData[i] = 0f
+                                tensorData[plane + i] = 0f
+                                tensorData[2 * plane + i] = 0f
+                            }
+                        } else {
+                            for (pxIdx in 0 until 1024) {
+                                val i = row + pxIdx
+                                if (pxIdx >= validW1024) {
+                                    tensorData[i] = 0f
+                                    tensorData[plane + i] = 0f
+                                    tensorData[2 * plane + i] = 0f
+                                } else {
+                                    val px = pixels[i]
+                                    val r = ((px shr 16) and 0xFF).toFloat()
+                                    val g = ((px shr 8) and 0xFF).toFloat()
+                                    val b = (px and 0xFF).toFloat()
+                                    tensorData[i] = (r - 123.675f) * invR
+                                    tensorData[plane + i] = (g - 116.28f) * invG
+                                    tensorData[2 * plane + i] = (b - 103.53f) * invB
+                                }
+                            }
+                        }
                     }
 
                     val encInputName = enc.inputNames.first()
@@ -565,23 +612,23 @@ class SmartSegmenter(
                     }
                 }
 
-                // 4. Map boxes (labels 2.0 top-left, 3.0 bottom-right) & points into 1024-space
+                // 4. Map boxes (labels 2.0 top-left, 3.0 bottom-right) & points into valid (validW1024, validH1024) padded space
                 val coordsList = mutableListOf<Float>()
                 val labelsList = mutableListOf<Float>()
 
                 for (box in finalPrompts.boxes) {
                     if (box.size >= 4) {
-                        val x0 = (box[0].coerceIn(0f, 1f)) * 1024f
-                        val y0 = (box[1].coerceIn(0f, 1f)) * 1024f
-                        val x1 = ((box[0] + box[2]).coerceIn(0f, 1f)) * 1024f
-                        val y1 = ((box[1] + box[3]).coerceIn(0f, 1f)) * 1024f
+                        val x0 = (box[0].coerceIn(0f, 1f)) * validW1024.toFloat()
+                        val y0 = (box[1].coerceIn(0f, 1f)) * validH1024.toFloat()
+                        val x1 = ((box[0] + box[2]).coerceIn(0f, 1f)) * validW1024.toFloat()
+                        val y1 = ((box[1] + box[3]).coerceIn(0f, 1f)) * validH1024.toFloat()
                         coordsList.add(x0); coordsList.add(y0); labelsList.add(2.0f)
                         coordsList.add(x1); coordsList.add(y1); labelsList.add(3.0f)
                     }
                 }
                 for (pt in finalPrompts.points) {
-                    coordsList.add(pt.x.coerceIn(0f, 1f) * 1024f)
-                    coordsList.add(pt.y.coerceIn(0f, 1f) * 1024f)
+                    coordsList.add(pt.x.coerceIn(0f, 1f) * validW1024.toFloat())
+                    coordsList.add(pt.y.coerceIn(0f, 1f) * validH1024.toFloat())
                     labelsList.add(pt.label.toFloat())
                 }
                 if (finalPrompts.boxes.isEmpty() && finalPrompts.points.isNotEmpty()) {
@@ -613,7 +660,7 @@ class SmartSegmenter(
                     }
 
                     dec.run(decInputs).use { decRes ->
-                        var bestMaskIdx = 0
+                        var scoresArr: FloatArray? = null
                         var maskTensor: OnnxTensor? = null
                         for ((idx, entry) in decRes.withIndex()) {
                             val t = entry.value as? OnnxTensor ?: continue
@@ -621,7 +668,7 @@ class SmartSegmenter(
                             if (shape.size == 2 && shape[0] == 1L && shape[1] in 1L..4L) {
                                 val scores = FloatArray(shape[1].toInt())
                                 t.floatBuffer.get(scores)
-                                bestMaskIdx = scores.indices.maxByOrNull { scores[it] } ?: 0
+                                scoresArr = scores
                             } else if (shape.size == 4 && maskTensor == null) {
                                 maskTensor = t
                             } else if (idx == 0 && maskTensor == null && shape.size == 4) {
@@ -635,20 +682,44 @@ class SmartSegmenter(
                         val mh = mShape[2].toInt().coerceAtLeast(1)
                         val mw = mShape[3].toInt().coerceAtLeast(1)
                         val planeSize = mh * mw
-                        val pickedIdx = bestMaskIdx.coerceIn(0, numMasks - 1)
 
                         val fb = chosenMask.floatBuffer
                         val allLogits = FloatArray(fb.remaining())
                         fb.get(allLogits)
 
-                        val rawMask = FloatArray(planeSize)
+                        // If ONNX decoder already cropped/resized via orig_im_size to (w, h), use full mw x mh;
+                        // otherwise slice only the unpadded [0..mwValid, 0..mhValid] region from the 1024-space logits.
+                        val alreadyCropped = (mw == w && mh == h)
+                        val mwValid = if (alreadyCropped) mw else ((mw.toFloat() * validW1024) / 1024f).roundToInt().coerceIn(1, mw)
+                        val mhValid = if (alreadyCropped) mh else ((mh.toFloat() * validH1024) / 1024f).roundToInt().coerceIn(1, mh)
+
+                        val pickedIdx = selectBestWholeObjectMaskIdx(
+                            allLogits = allLogits,
+                            numMasks = numMasks,
+                            mw = mw,
+                            mh = mh,
+                            mwValid = mwValid,
+                            mhValid = mhValid,
+                            scores = scoresArr,
+                            boxes = finalPrompts.boxes
+                        )
+
+                        val croppedMask = FloatArray(mwValid * mhValid)
                         val offset = pickedIdx * planeSize
-                        for (i in 0 until planeSize) {
-                            val logit = allLogits.getOrElse(offset + i) { -10f }
-                            rawMask[i] = (1.0f / (1.0f + exp(-logit))).coerceIn(0f, 1f)
+                        for (cy in 0 until mhValid) {
+                            val srcRow = offset + cy * mw
+                            val dstRow = cy * mwValid
+                            for (cx in 0 until mwValid) {
+                                val logit = allLogits.getOrElse(srcRow + cx) { -10f }
+                                croppedMask[dstRow + cx] = (1.0f / (1.0f + exp(-logit))).coerceIn(0f, 1f)
+                            }
                         }
 
-                        val resized = resizeMaskBilinear(rawMask, mw, mh, w, h)
+                        val resized = if (mwValid == w && mhValid == h) {
+                            croppedMask
+                        } else {
+                            resizeMaskBilinear(croppedMask, mwValid, mhValid, w, h)
+                        }
                         var maskRes = MaskResult(w, h, resized)
 
                         // 5. Apply local color-aware circle snapping for tiny fingers/sleeves/gap slivers
@@ -666,6 +737,162 @@ class SmartSegmenter(
         } finally {
             if (workBmp !== source && !workBmp.isRecycled) workBmp.recycle()
         }
+    }
+
+    /**
+     * Ranks EdgeSAM's candidate decoder masks [0..numMasks-1] by IoU score combined with prompt-box
+     * coverage consistency, preventing small sub-part masks (e.g., face-only or half-head) or spills.
+     */
+    private fun selectBestWholeObjectMaskIdx(
+        allLogits: FloatArray,
+        numMasks: Int,
+        mw: Int,
+        mh: Int,
+        mwValid: Int,
+        mhValid: Int,
+        scores: FloatArray?,
+        boxes: List<List<Float>>
+    ): Int {
+        if (numMasks <= 1) return 0
+        val defaultIdx = scores?.indices?.maxByOrNull { scores[it] }?.coerceIn(0, numMasks - 1) ?: 0
+        if (boxes.isEmpty() || boxes[0].size < 4) return defaultIdx
+
+        val box = boxes[0]
+        val bx0 = (box[0].coerceIn(0f, 1f) * mwValid).roundToInt().coerceIn(0, mwValid - 1)
+        val by0 = (box[1].coerceIn(0f, 1f) * mhValid).roundToInt().coerceIn(0, mhValid - 1)
+        val bx1 = ((box[0] + box[2]).coerceIn(0f, 1f) * mwValid).roundToInt().coerceIn(bx0 + 1, mwValid)
+        val by1 = ((box[1] + box[3]).coerceIn(0f, 1f) * mhValid).roundToInt().coerceIn(by0 + 1, mhValid)
+        val boxArea = ((bx1 - bx0) * (by1 - by0)).coerceAtLeast(1)
+
+        val padX = ((bx1 - bx0) * 0.10f).roundToInt().coerceAtLeast(1)
+        val padY = ((by1 - by0) * 0.10f).roundToInt().coerceAtLeast(1)
+        val ex0 = (bx0 - padX).coerceAtLeast(0)
+        val ey0 = (by0 - padY).coerceAtLeast(0)
+        val ex1 = (bx1 + padX).coerceAtMost(mwValid)
+        val ey1 = (by1 + padY).coerceAtMost(mhValid)
+
+        val maxScore = scores?.maxOrNull() ?: 1.0f
+        var bestIdx = defaultIdx
+        var bestRank = -1e9f
+        val planeSize = mw * mh
+
+        for (k in 0 until numMasks) {
+            val baseScore = scores?.getOrNull(k) ?: 0.5f
+            val offset = k * planeSize
+            var inBoxFg = 0
+            var totalFg = 0
+            var outBoxFg = 0
+
+            for (cy in 0 until mhValid) {
+                val rowOff = offset + cy * mw
+                val inY = cy in by0 until by1
+                val inExY = cy in ey0 until ey1
+                for (cx in 0 until mwValid) {
+                    if (allLogits.getOrElse(rowOff + cx) { -10f } > 0f) {
+                        totalFg++
+                        if (inY && cx in bx0 until bx1) {
+                            inBoxFg++
+                        } else if (!(inExY && cx in ex0 until ex1)) {
+                            outBoxFg++
+                        }
+                    }
+                }
+            }
+
+            val boxFill = inBoxFg.toFloat() / boxArea.toFloat()
+            val outSpill = if (totalFg > 0) outBoxFg.toFloat() / totalFg.toFloat() else 0f
+            var rank = baseScore
+            if (boxFill < 0.22f && baseScore >= maxScore - 0.18f) {
+                rank -= 0.35f
+            } else if (baseScore >= maxScore - 0.15f) {
+                rank += 0.15f * boxFill.coerceAtMost(0.85f)
+            }
+            if (outSpill > 0.45f) {
+                rank -= 0.25f
+            }
+            if (rank > bestRank) {
+                bestRank = rank
+                bestIdx = k
+            }
+        }
+        return bestIdx.coerceIn(0, numMasks - 1)
+    }
+
+    /**
+     * Derives spread positive interior anchors (head, torso, left/right quartiles) and outer background
+     * negative anchors inside a detected "person" box so EdgeSAM captures full hair, face, and clothes.
+     */
+    private suspend fun deriveMultiPointPersonPrompt(source: Bitmap, box: List<Float>): SamPromptOptions {
+        val probeW = 128
+        val probeH = 128
+        val probe = getMediaPipeMask(source, probeW, probeH)
+
+        val bx = box[0].coerceIn(0f, 1f)
+        val by = box[1].coerceIn(0f, 1f)
+        val bw = box[2].coerceIn(0.02f, 1f - bx)
+        val bh = box[3].coerceIn(0.02f, 1f - by)
+
+        val x0 = (bx * probeW).roundToInt().coerceIn(0, probeW - 1)
+        val y0 = (by * probeH).roundToInt().coerceIn(0, probeH - 1)
+        val x1 = ((bx + bw) * probeW).roundToInt().coerceIn(x0 + 1, probeW)
+        val y1 = ((by + bh) * probeH).roundToInt().coerceIn(y0 + 1, probeH)
+
+        val bandSpan = (y1 - y0).coerceAtLeast(3)
+        val yCut1 = y0 + (bandSpan * 0.33f).roundToInt()
+        val yCut2 = y0 + (bandSpan * 0.66f).roundToInt()
+        val midX = (x0 + x1) / 2
+
+        fun bandCentroid(rx0: Int, rx1: Int, ry0: Int, ry1: Int): SamPointPrompt? {
+            var sx = 0f
+            var sy = 0f
+            var cnt = 0
+            for (y in ry0 until ry1) {
+                val row = y * probeW
+                for (x in rx0 until rx1) {
+                    if (probe.data[row + x] >= 0.65f) {
+                        sx += x
+                        sy += y
+                        cnt++
+                    }
+                }
+            }
+            return if (cnt >= 6) {
+                SamPointPrompt(
+                    (sx / cnt / probeW).coerceIn(0f, 1f),
+                    (sy / cnt / probeH).coerceIn(0f, 1f),
+                    1
+                )
+            } else {
+                null
+            }
+        }
+
+        val pts = mutableListOf<SamPointPrompt>()
+        bandCentroid(x0, x1, y0, yCut1)?.let { pts.add(it) }
+        bandCentroid(x0, x1, yCut1, yCut2)?.let { pts.add(it) }
+        bandCentroid(x0, midX, yCut2, y1)?.let { pts.add(it) }
+        bandCentroid(midX, x1, yCut2, y1)?.let { pts.add(it) }
+
+        if (pts.isEmpty()) {
+            val cx = (bx + bw * 0.5f).coerceIn(0f, 1f)
+            pts.add(SamPointPrompt(cx, (by + bh * 0.25f).coerceIn(0f, 1f), 1))
+            pts.add(SamPointPrompt(cx, (by + bh * 0.50f).coerceIn(0f, 1f), 1))
+            pts.add(SamPointPrompt(cx, (by + bh * 0.72f).coerceIn(0f, 1f), 1))
+        }
+
+        // Add negative anchors in upper outer corners only where strictly low foreground confidence (< 0.15)
+        val negLeftX = ((bx - 0.06f).coerceIn(0.02f, 0.98f))
+        val negRightX = ((bx + bw + 0.06f).coerceIn(0.02f, 0.98f))
+        val negY = (by + bh * 0.15f).coerceIn(0.04f, 0.45f)
+        val nyIdx = (negY * probeH).roundToInt().coerceIn(0, probeH - 1) * probeW
+        if (bx > 0.08f && probe.data[nyIdx + (negLeftX * probeW).roundToInt().coerceIn(0, probeW - 1)] < 0.15f) {
+            pts.add(SamPointPrompt(negLeftX, negY, 0))
+        }
+        if (bx + bw < 0.92f && probe.data[nyIdx + (negRightX * probeW).roundToInt().coerceIn(0, probeW - 1)] < 0.15f) {
+            pts.add(SamPointPrompt(negRightX, negY, 0))
+        }
+
+        return SamPromptOptions(boxes = listOf(listOf(bx, by, bw, bh)), points = pts)
     }
 
     private suspend fun deriveAutoPromptFromMask(source: Bitmap): SamPromptOptions {
@@ -702,9 +929,14 @@ class SmartSegmenter(
             val bh = ((maxY - minY + 1).toFloat() / probeH).coerceIn(0.02f, 1f - by)
             val cx = (sumX / count / probeW).coerceIn(0f, 1f)
             val cy = (sumY / count / probeH).coerceIn(0f, 1f)
+            val pts = mutableListOf(SamPointPrompt(cx, cy, 1))
+            if (bh >= 0.30f) {
+                pts.add(SamPointPrompt(cx, (by + bh * 0.25f).coerceIn(0f, 1f), 1))
+                pts.add(SamPointPrompt(cx, (by + bh * 0.72f).coerceIn(0f, 1f), 1))
+            }
             SamPromptOptions(
                 boxes = listOf(listOf(bx, by, bw, bh)),
-                points = listOf(SamPointPrompt(cx, cy, 1))
+                points = pts
             )
         } else {
             SamPromptOptions(points = listOf(SamPointPrompt(0.5f, 0.5f, 1)))
@@ -874,9 +1106,9 @@ class SmartSegmenter(
     }
 
     private fun computeBitmapHash(bmp: Bitmap): Int {
-        val sample = Bitmap.createScaledBitmap(bmp, 16, 16, false)
-        val px = IntArray(256)
-        sample.getPixels(px, 0, 16, 0, 0, 16, 16)
+        val sample = Bitmap.createScaledBitmap(bmp, 32, 32, false)
+        val px = IntArray(1024)
+        sample.getPixels(px, 0, 32, 0, 0, 32, 32)
         if (sample !== bmp) sample.recycle()
         var h = bmp.width * 31 + bmp.height
         for (p in px) h = h * 31 + p
