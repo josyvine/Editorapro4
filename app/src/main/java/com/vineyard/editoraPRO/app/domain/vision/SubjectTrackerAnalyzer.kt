@@ -344,7 +344,7 @@ class SubjectTrackerAnalyzer(
             val by = b.box[1]
             val bw = b.box[2]
             val bh = b.box[3]
-            if (bw > 0.92f && bh > 0.92f) return@mapNotNull null
+            if (bw > 0.985f && bh > 0.985f) return@mapNotNull null
             val x = bx.coerceIn(0f, 0.98f)
             val y = by.coerceIn(0f, 0.98f)
             val w = bw.coerceIn(0.03f, 1f - x)
@@ -535,7 +535,7 @@ class SubjectTrackerAnalyzer(
             }
         }
         val areaFrac = hits.toFloat() / (w * h).toFloat()
-        if (areaFrac < 0.012f || areaFrac > 0.65f || maxX <= minX || maxY <= minY) return null
+        if (areaFrac < 0.012f || areaFrac > 0.95f || maxX <= minX || maxY <= minY) return null
 
         val nx = (minX.toFloat() / w).coerceIn(0f, 0.96f)
         val ny = (minY.toFloat() / h).coerceIn(0f, 0.96f)
@@ -618,21 +618,25 @@ class SubjectTrackerAnalyzer(
 
         anchors.forEach { result[it.sampleIndex] = it.det }
 
-        // Backward SAD tracking before first anchor in shot
+        // Backward SAD tracking before first anchor in shot (anchored to avoid background drift)
         val first = anchors.first()
         if (first.sampleIndex > minIdx) {
             val firstSample = sampleByIndex[first.sampleIndex]
             if (firstSample != null) {
-                var patch = extractPatch(firstSample.rgb36x64, first.det.cx, first.det.cy)
+                val anchorPatch = extractPatch(firstSample.rgb36x64, first.det.cx, first.det.cy)
+                var curPatch = anchorPatch
                 var curCx = first.det.cx
                 var curCy = first.det.cy
                 for (idx in (first.sampleIndex - 1) downTo minIdx) {
                     val s = sampleByIndex[idx] ?: continue
-                    val tracked = trackPatchStep(s.rgb36x64, patch, curCx, curCy, searchR = 5)
-                    val src = if (tracked.sad < 40f) {
+                    val tracked = trackPatchStep(s.rgb36x64, curPatch, curCx, curCy, searchR = 5)
+                    val candPatch = extractPatch(s.rgb36x64, tracked.cx, tracked.cy)
+                    val anchorDrift = computeMad(candPatch, anchorPatch)
+                    val totalShift = hypot(tracked.cx - first.det.cx, tracked.cy - first.det.cy)
+                    val src = if (tracked.sad < 38f && anchorDrift < 44f && totalShift <= 0.38f) {
                         curCx = tracked.cx
                         curCy = tracked.cy
-                        patch = extractPatch(s.rgb36x64, curCx, curCy)
+                        curPatch = blendPatch(anchorPatch, candPatch, 0.70f)
                         "sad"
                     } else {
                         "hold"
@@ -644,21 +648,25 @@ class SubjectTrackerAnalyzer(
             }
         }
 
-        // Forward SAD tracking after last anchor in shot
+        // Forward SAD tracking after last anchor in shot (anchored to avoid background drift)
         val last = anchors.last()
         if (last.sampleIndex < maxIdx) {
             val lastSample = sampleByIndex[last.sampleIndex]
             if (lastSample != null) {
-                var patch = extractPatch(lastSample.rgb36x64, last.det.cx, last.det.cy)
+                val anchorPatch = extractPatch(lastSample.rgb36x64, last.det.cx, last.det.cy)
+                var curPatch = anchorPatch
                 var curCx = last.det.cx
                 var curCy = last.det.cy
                 for (idx in (last.sampleIndex + 1)..maxIdx) {
                     val s = sampleByIndex[idx] ?: continue
-                    val tracked = trackPatchStep(s.rgb36x64, patch, curCx, curCy, searchR = 5)
-                    val src = if (tracked.sad < 40f) {
+                    val tracked = trackPatchStep(s.rgb36x64, curPatch, curCx, curCy, searchR = 5)
+                    val candPatch = extractPatch(s.rgb36x64, tracked.cx, tracked.cy)
+                    val anchorDrift = computeMad(candPatch, anchorPatch)
+                    val totalShift = hypot(tracked.cx - last.det.cx, tracked.cy - last.det.cy)
+                    val src = if (tracked.sad < 38f && anchorDrift < 44f && totalShift <= 0.38f) {
                         curCx = tracked.cx
                         curCy = tracked.cy
-                        patch = extractPatch(s.rgb36x64, curCx, curCy)
+                        curPatch = blendPatch(anchorPatch, candPatch, 0.70f)
                         "sad"
                     } else {
                         "hold"
@@ -685,7 +693,8 @@ class SubjectTrackerAnalyzer(
                 val s = sampleByIndex[idx]
                 if (patchA != null && s != null) {
                     val tr = trackPatchStep(s.rgb36x64, patchA, cx, cy, searchR = 4)
-                    if (tr.sad < 36f) {
+                    val candPatch = extractPatch(s.rgb36x64, tr.cx, tr.cy)
+                    if (tr.sad < 36f && computeMad(candPatch, patchA) < 44f) {
                         cx = tr.cx * 0.65f + cx * 0.35f
                         cy = tr.cy * 0.65f + cy * 0.35f
                         src = "sad"
@@ -859,6 +868,18 @@ class SubjectTrackerAnalyzer(
             sum += abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
         }
         return sum.toFloat() / a.size.toFloat()
+    }
+
+    private fun blendPatch(anchor: ByteArray, cand: ByteArray, anchorWeight: Float = 0.70f): ByteArray {
+        if (anchor.size != cand.size) return anchor
+        val candWeight = 1f - anchorWeight
+        val out = ByteArray(anchor.size)
+        for (i in anchor.indices) {
+            val a = anchor[i].toInt() and 0xFF
+            val c = cand[i].toInt() and 0xFF
+            out[i] = (a * anchorWeight + c * candWeight).roundToInt().coerceIn(0, 255).toByte()
+        }
+        return out
     }
 
     private data class PatchTrackResult(val cx: Float, val cy: Float, val sad: Float)
