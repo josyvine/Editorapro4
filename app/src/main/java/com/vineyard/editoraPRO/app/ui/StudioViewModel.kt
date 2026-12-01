@@ -901,26 +901,24 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             try {
                 val cur = _uiState.value
-                val firstClip = cur.userClips.firstOrNull()
-                val targetW = cur.refAnalysis?.meta?.aspectWidth?.takeIf { it > 0 }
-                    ?: cur.refWidth.takeIf { it > 0 }
-                    ?: firstClip?.width?.takeIf { it > 0 }
-                    ?: 9
-                val targetH = cur.refAnalysis?.meta?.aspectHeight?.takeIf { it > 0 }
-                    ?: cur.refHeight.takeIf { it > 0 }
-                    ?: firstClip?.height?.takeIf { it > 0 }
-                    ?: 16
-
                 val results = cur.userClipTrackingReports.toMutableMap()
                 val totalClips = cur.userClips.size.coerceAtLeast(1)
 
                 for ((idx, clip) in cur.userClips.withIndex()) {
+                    val clipTargetW = clip.width.takeIf { it > 0 }
+                        ?: cur.refAnalysis?.meta?.aspectWidth?.takeIf { it > 0 }
+                        ?: cur.refWidth.takeIf { it > 0 }
+                        ?: 9
+                    val clipTargetH = clip.height.takeIf { it > 0 }
+                        ?: cur.refAnalysis?.meta?.aspectHeight?.takeIf { it > 0 }
+                        ?: cur.refHeight.takeIf { it > 0 }
+                        ?: 16
                     val baseProg = idx.toFloat() / totalClips.toFloat()
                     val report = services.subjectTrackerAnalyzer.analyzeClipAsset(
                         clip = clip,
                         clipIndex = idx,
-                        targetAspectW = targetW,
-                        targetAspectH = targetH,
+                        targetAspectW = clipTargetW,
+                        targetAspectH = clipTargetH,
                         onProgress = { subProg, msg ->
                             val overall = (baseProg + (subProg / totalClips.toFloat())).coerceIn(0f, 1f)
                             _uiState.update {
