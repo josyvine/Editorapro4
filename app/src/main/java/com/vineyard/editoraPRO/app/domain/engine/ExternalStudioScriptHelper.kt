@@ -37,7 +37,13 @@ object ExternalStudioScriptHelper {
         userClipTracking: List<ClipTrackingReport> = emptyList()
     ): String {
         val clipManifest = if (clips.isEmpty()) {
-            "No user media clips pre-loaded in app (if you upload files directly in AI Studio Web, map clipIndex 0..N in exact order)."
+            listOf(
+                "NOTE: 0 user media clips pre-loaded in app yet.",
+                "- If the user attaches files directly in Google AI Studio Web, map them strictly as `clips[0]`..`clips[N-1]` in the order attached.",
+                "- DYNAMIC CLIPS-SAFE GUARD: Always write defensive code inside `init(clips)` and `renderFrame(..., clips)`:",
+                "  `const mainClip = (Array.isArray(clips) && clips.length > 0) ? (clips.find(c => !c.isImage) || clips[0]) : null;`",
+                "  If `clips.length === 0` or a clip frame returns null, fall back gracefully to procedural Canvas2D/Shader visuals rather than crashing on `undefined.width`!"
+            ).joinToString("\n")
         } else {
             clips.mapIndexed { idx, c ->
                 val kind = if (c.isImage) "IMAGE" else "VIDEO"
@@ -53,16 +59,26 @@ object ExternalStudioScriptHelper {
             listOfNotNull(
                 "REFERENCE VIDEO TELEMETRY (loaded in app for audio/timing reference: \"$refName\", ${refWidth}x${refHeight}, ${"%.2f".format(refDurationSec)}s):",
                 if (refSceneCuts.isNotEmpty()) "  Detected visual cuts (sec): $refSceneCuts" else null,
-                if (refBeats.isNotEmpty()) "  Detected audio beats (sec): $refBeats" else null
+                if (refBeats.isNotEmpty()) "  Detected audio beats (sec): $refBeats" else null,
+                "  Note: In the app, Step 1 Reference Audio will automatically be supplied during preview/export if Include Audio Track is ON."
             ).joinToString("\n")
         } else {
-            "REFERENCE VIDEO NOTE: If I attached a Reference Video here in Google AI Studio Web, analyze it A-to-Z (exact duration, aspect ratio, every visual cut, beat timing, transitions, blur direction, shaders, color grading, overlays, and whether foreground cutouts are needed). If NO Reference Video is attached, build the edit purely from my User Media and User Prompt."
+            listOf(
+                "REFERENCE VIDEO NOTE:",
+                "- If I attached a Reference Video here in Google AI Studio Web, analyze it A-to-Z (exact duration, aspect ratio, every visual cut, beat timing, transitions, blur direction, shaders, color grading, overlays, and whether foreground cutouts are needed).",
+                "- If NO Reference Video is attached, build the edit purely from my User Media and User Prompt."
+            ).joinToString("\n")
         }
 
         val audioBlock = if (customAudioDurationSec > 0.05f) {
             "CUSTOM AUDIO ATTACHED IN APP: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s), beats(sec)=$customAudioBeats"
         } else {
-            "AUDIO HANDLING: If I loaded Reference Video or Custom Audio in the app, the app automatically supplies that audio track. Only call `runtime.extractAudio(clips[idx])` + `runtime.setAudioBuffer(...)` in `init(clips)` if `hasAudio === true` on a user clip AND my prompt wants that clip's audio."
+            listOf(
+                "AUDIO RESOLUTION & SYNC HIERARCHY (HOW THE APP HANDLES AUDIO):",
+                "1. If Custom Audio is attached or a Reference Video is loaded in Step 1, the app supplies that audio track automatically.",
+                "2. If `clips[idx].hasAudio === true` on a user video AND the user prompt explicitly requests that clip's audio, call `const ab = runtime.extractAudio(clips[idx]); if (ab) runtime.setAudioBuffer(ab);` inside `init(clips)`.",
+                "3. If NO user audio is used AND the edit needs beat-synced rhythm (e.g. photo collage / procedural animation), synthesize a lightweight beat track via `OfflineAudioContext` (sine/triangle/sawtooth oscillators + gain ramps) and pass it to `runtime.setAudioBuffer(...)`."
+            ).joinToString("\n")
         }
 
         val hasTracking = refTracking != null || userClipTracking.isNotEmpty()
@@ -75,7 +91,7 @@ object ExternalStudioScriptHelper {
                 "- CRITICAL TRACKING RULES WHEN THIS DATA IS PRESENT:",
                 "  1) Embed the verified `shots` and `tracks` keyframe array directly as a constant in your JS code — DO NOT waste startup time scanning frames with `runtime.detectBoxes(...)` in `init(clips)`!",
                 "  2) Interpolate `(cx, cy, x, y, w, h)` ONLY between adjacent keyframes sharing the SAME `shotId` — snap immediately on `shotId` changes so effects/portals never lag behind or smear across cuts!",
-                "  3) When calling `runtime.segmentSam(src, w, h, prompt, opts)`, pass `{ boxes: [{ x, y, width: w, height: h }], points: [{ x: cx, y: cy, label: 1 }] }` from the interpolated tracking state (key SAM cache by `shotId + timeWindow` so masks never leak across cuts).",
+                "  3) When calling `runtime.segmentSam(src, w, h, prompt, opts)`, pass `{ boxes: [[x, y, w, h]], points: [{ x: cx, y: cy, label: 1 }] }` from the interpolated tracking state (key SAM cache by `shotId + timeWindow` so masks never leak across cuts).",
                 "  4) In GLSL shaders (`v_uv.y = 1` top, `0` bottom), convert screen `cy` using `glY = 1.0 - cy`.",
                 bundleText
             )
@@ -94,6 +110,7 @@ object ExternalStudioScriptHelper {
             "JSON clipSummaries: $clipSummariesJson",
             "",
             refBlock,
+            "",
             audioBlock
         ) + trackingLines + listOf(
             "",
@@ -107,7 +124,8 @@ object ExternalStudioScriptHelper {
             "3. DYNAMIC SEGMENTATION CHOICE: Decide dynamically between `runtime.segmentMediaPipe` vs `runtime.segmentSam` (pass `{}` for zero-click auto-prompt, or `runtime.detectBoxes` + `runtime.segmentSam` for multi-subject scenes) per the Engine Selection Rules & User Prompt above — never hardcode!",
             "4. SHADERS & COMPOSITING ISOLATION: Use `await runtime.runShader(...)` for FBM procedural skies/smoke, motion blur, bloom, flashes, and grading. Always perform `source-in`/`destination-in` tinting on an isolated `runtime.getCanvas(...)`, never directly on main `ctx`.",
             "5. RESOLUTION-INDEPENDENT SCALING & TIMING: Compute every size, coordinate, lineWidth, and font proportionally from `(width, height)`. Parameter `t` is in seconds (`0..duration`); never multiply `t * duration`.",
-            "6. SELF-CONTAINED SCRIPT: Include any helper functions directly in the script so it runs standalone in QuickJS without external imports.",
+            "6. APP TECHNICAL VALIDATION COMPLIANCE: The app automatically validates 8-14 test frames across `0..duration`. Your rendered frames must contain real visible, non-black, non-uniform content (`nonBlackPct >= 1% && flatPct < 96%`). Always draw background visuals on `ctx` first!",
+            "7. SELF-CONTAINED SCRIPT: Include any helper functions directly in the script so it runs standalone in QuickJS without external imports.",
             "",
             "EXACT OUTPUT FORMAT (DO NOT SKIP MARKERS):",
             "Output ONLY the two sections below so the app can import your script directly:",
