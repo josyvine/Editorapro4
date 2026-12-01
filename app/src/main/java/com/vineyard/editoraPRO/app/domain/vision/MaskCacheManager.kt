@@ -10,16 +10,17 @@ data class CachedSamEmbedding(
 
 /**
  * Thread-safe multi-frame LRU cache for SmartSegmenter:
- * - Caches EfficientDet box lists, EdgeSAM encoder embeddings, and quantized 8-bit masks
+ * - Caches EfficientDet box lists, bfloat16-compressed EdgeSAM encoder embeddings, and quantized 8-bit masks
  *   so slow-motion, forward-reverse ramps, scrubbing, and re-exports avoid redundant ONNX/TFLite runs.
- * - Stores masks internally as compact ByteArrays (4x smaller than FloatArrays) to stay safe on heap.
+ * - Stores masks internally as compact ByteArrays (4x smaller than FloatArrays) and embeddings as bfloat16
+ *   ShortArrays (2x smaller than FloatArrays) to hold more keyframes safely on heap.
  * - Incorporates dynamic pinSignature so user mask touch-up pins invalidate only affected frames.
  */
 class MaskCacheManager(
-    private val maxEmbeddings: Int = 6,
-    private val maxSamMasks: Int = 40,
-    private val maxMediaPipeMasks: Int = 24,
-    private val maxBoxes: Int = 64
+    private val maxEmbeddings: Int = 16,
+    private val maxSamMasks: Int = 64,
+    private val maxMediaPipeMasks: Int = 36,
+    private val maxBoxes: Int = 96
 ) {
     private data class MaskKey(
         val frameHash: Int,
@@ -35,27 +36,41 @@ class MaskCacheManager(
         val bytes: ByteArray
     )
 
+    private data class CompactEmbedding(
+        val bf16: ShortArray,
+        val shape: LongArray
+    )
+
     private val lock = Any()
 
-    private val embeddingCache = object : LinkedHashMap<Int, CachedSamEmbedding>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, CachedSamEmbedding>?): Boolean {
-            return size > maxEmbeddings
+    private val effectiveMaxEmbeddings: Int = run {
+        val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+        when {
+            maxHeapMb <= 256L -> minOf(maxEmbeddings, 8)
+            maxHeapMb <= 384L -> minOf(maxEmbeddings, 12)
+            else -> maxEmbeddings
+        }.coerceAtLeast(1)
+    }
+
+    private val embeddingCache = object : LinkedHashMap<Int, CompactEmbedding>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, CompactEmbedding>?): Boolean {
+            return size > effectiveMaxEmbeddings
         }
     }
 
-    private val samMaskCache = object : LinkedHashMap<MaskKey, CompactMask>(64, 0.75f, true) {
+    private val samMaskCache = object : LinkedHashMap<MaskKey, CompactMask>(96, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<MaskKey, CompactMask>?): Boolean {
             return size > maxSamMasks
         }
     }
 
-    private val mediaPipeMaskCache = object : LinkedHashMap<MaskKey, CompactMask>(32, 0.75f, true) {
+    private val mediaPipeMaskCache = object : LinkedHashMap<MaskKey, CompactMask>(48, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<MaskKey, CompactMask>?): Boolean {
             return size > maxMediaPipeMasks
         }
     }
 
-    private val boxesCache = object : LinkedHashMap<Int, List<DetectedBox>>(64, 0.75f, true) {
+    private val boxesCache = object : LinkedHashMap<Int, List<DetectedBox>>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<DetectedBox>>?): Boolean {
             return size > maxBoxes
         }
@@ -86,12 +101,13 @@ class MaskCacheManager(
         }
     }
 
-    fun getEmbedding(frameHash: Int): CachedSamEmbedding? = synchronized(lock) {
-        embeddingCache[frameHash]
+    fun getEmbedding(frameHash: Int): CachedSamEmbedding? {
+        val compact = synchronized(lock) { embeddingCache[frameHash] } ?: return null
+        return expandEmbedding(compact)
     }
 
     fun putEmbedding(frameHash: Int, data: FloatArray, shape: LongArray) {
-        val entry = CachedSamEmbedding(data = data, shape = shape.copyOf())
+        val entry = compressEmbedding(data, shape)
         synchronized(lock) {
             embeddingCache[frameHash] = entry
         }
@@ -140,6 +156,29 @@ class MaskCacheManager(
             mediaPipeMaskCache.clear()
             boxesCache.clear()
         }
+    }
+
+    private fun compressEmbedding(data: FloatArray, shape: LongArray): CompactEmbedding {
+        val bf16 = ShortArray(data.size)
+        for (i in data.indices) {
+            val bits = java.lang.Float.floatToRawIntBits(data[i])
+            val rounded = if ((bits and 0x7F800000) >= 0x7F000000) {
+                bits
+            } else {
+                bits + 0x7FFF + ((bits ushr 16) and 1)
+            }
+            bf16[i] = (rounded ushr 16).toShort()
+        }
+        return CompactEmbedding(bf16, shape.copyOf())
+    }
+
+    private fun expandEmbedding(compact: CompactEmbedding): CachedSamEmbedding {
+        val out = FloatArray(compact.bf16.size)
+        val src = compact.bf16
+        for (i in src.indices) {
+            out[i] = java.lang.Float.intBitsToFloat((src[i].toInt() and 0xFFFF) shl 16)
+        }
+        return CachedSamEmbedding(data = out, shape = compact.shape.copyOf())
     }
 
     private fun compressMask(mask: MaskResult): CompactMask? {
