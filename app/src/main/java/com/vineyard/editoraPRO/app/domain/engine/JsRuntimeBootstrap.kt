@@ -18,6 +18,56 @@ object JsRuntimeBootstrap {
             return "";
           }
 
+          function _toFloat32(raw) {
+            if (!raw) return new Float32Array(0);
+            if (raw instanceof ArrayBuffer || (!raw.buffer && typeof raw.byteLength === "number")) {
+              const alignedLen = raw.byteLength - (raw.byteLength % 4);
+              return alignedLen > 0
+                ? (alignedLen === raw.byteLength ? new Float32Array(raw) : new Float32Array(raw.slice(0, alignedLen)))
+                : new Float32Array(0);
+            }
+            if (raw.buffer) {
+              const off = raw.byteOffset || 0;
+              const len = raw.byteLength || 0;
+              const alignedLen = len - (len % 4);
+              if (alignedLen <= 0) return new Float32Array(0);
+              if (off % 4 === 0) return new Float32Array(raw.buffer, off, (alignedLen / 4) | 0);
+              return new Float32Array(raw.buffer.slice(off, off + alignedLen));
+            }
+            if (Array.isArray(raw) || typeof raw.length === "number") {
+              return new Float32Array(raw);
+            }
+            return new Float32Array(0);
+          }
+
+          function _toUint8Clamped(raw, fallbackLen) {
+            if (!raw) return new Uint8ClampedArray(fallbackLen);
+            if (raw instanceof ArrayBuffer || (!raw.buffer && typeof raw.byteLength === "number")) {
+              return new Uint8ClampedArray(raw, 0, raw.byteLength || fallbackLen);
+            }
+            if (raw.buffer) {
+              return new Uint8ClampedArray(raw.buffer, raw.byteOffset || 0, raw.byteLength || fallbackLen);
+            }
+            if (Array.isArray(raw) || typeof raw.length === "number") {
+              return new Uint8ClampedArray(raw);
+            }
+            return new Uint8ClampedArray(fallbackLen);
+          }
+
+          function _toInt8(raw) {
+            if (!raw) return new Int8Array(0);
+            if (raw instanceof ArrayBuffer || (!raw.buffer && typeof raw.byteLength === "number")) {
+              return new Int8Array(raw);
+            }
+            if (raw.buffer) {
+              return new Int8Array(raw.buffer, raw.byteOffset || 0, raw.byteLength || raw.length || 0);
+            }
+            if (Array.isArray(raw) || typeof raw.length === "number") {
+              return new Int8Array(raw);
+            }
+            return new Int8Array(0);
+          }
+
           function _makeGradient(id) {
             return {
               __gradId: id,
@@ -199,12 +249,12 @@ object JsRuntimeBootstrap {
                 const iw = Math.max(1, w | 0);
                 const ih = Math.max(1, h | 0);
                 const raw = __host.getImageData(handle, x | 0, y | 0, iw, ih);
-                const data = new Uint8ClampedArray(raw.buffer, raw.byteOffset || 0, raw.byteLength || (iw * ih * 4));
+                const data = _toUint8Clamped(raw, iw * ih * 4);
                 return { width: iw, height: ih, data: data };
               },
               putImageData: function(imgData, dx, dy) {
                 if (!imgData || !imgData.data) return;
-                const u8 = new Int8Array(imgData.data.buffer, imgData.data.byteOffset || 0, imgData.data.byteLength);
+                const u8 = _toInt8(imgData.data);
                 __host.putImageData(handle, u8, dx | 0, dy | 0, imgData.width | 0, imgData.height | 0);
               }
             };
@@ -270,12 +320,13 @@ object JsRuntimeBootstrap {
               return await __hostAsync.detectBoxes(_toHandle(media), Number(timeSec) || 0);
             },
             getMediaPipeMask: async function(media, w, h) {
-              const res = await __hostAsync.getMediaPipeMask(_toHandle(media), Math.max(2, w | 0), Math.max(2, h | 0));
-              const raw = res.bytes;
+              const rw = Math.max(2, w | 0);
+              const rh = Math.max(2, h | 0);
+              const res = await __hostAsync.getMediaPipeMask(_toHandle(media), rw, rh);
               return {
-                width: res.width,
-                height: res.height,
-                data: new Float32Array(raw.buffer, raw.byteOffset || 0, raw.byteLength / 4)
+                width: (res && res.width) || rw,
+                height: (res && res.height) || rh,
+                data: _toFloat32(res ? res.bytes : null)
               };
             },
             segmentMediaPipe: async function(media, w, h, featherOrOpts) {
@@ -292,12 +343,13 @@ object JsRuntimeBootstrap {
               return _wrapCanvasHandle(resH);
             },
             getSamMask: async function(media, w, h, promptOpts) {
-              const res = await __hostAsync.getSamMask(_toHandle(media), Math.max(2, w | 0), Math.max(2, h | 0), promptOpts || {});
-              const raw = res.bytes;
+              const rw = Math.max(2, w | 0);
+              const rh = Math.max(2, h | 0);
+              const res = await __hostAsync.getSamMask(_toHandle(media), rw, rh, promptOpts || {});
               return {
-                width: res.width,
-                height: res.height,
-                data: new Float32Array(raw.buffer, raw.byteOffset || 0, raw.byteLength / 4)
+                width: (res && res.width) || rw,
+                height: (res && res.height) || rh,
+                data: _toFloat32(res ? res.bytes : null)
               };
             },
             segmentSam: async function(media, w, h, promptOpts, featherOrOpts) {
@@ -348,7 +400,7 @@ object JsRuntimeBootstrap {
               }
               if (buf._channels && buf._channels.length > 0) {
                 const ch0 = buf._channels[0];
-                const u8 = new Int8Array(ch0.buffer, ch0.byteOffset || 0, ch0.byteLength);
+                const u8 = _toInt8(ch0);
                 __host.setAudioSamples(u8, buf.sampleRate | 0, 1);
               }
             }
