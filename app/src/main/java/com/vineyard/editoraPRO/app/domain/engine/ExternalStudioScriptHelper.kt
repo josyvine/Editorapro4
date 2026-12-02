@@ -87,11 +87,11 @@ object ExternalStudioScriptHelper {
             listOf(
                 "",
                 "PRE-VERIFIED ON-DEVICE OBJECT & MOTION TRACKING DATA (ZERO-CLICK TELEMETRY):",
-                "- Coordinates `(cx, cy, x, y, w, h)` are normalized `[0..1]` in screen top-left origin (`y=0` top, `y=1` bottom), aligned to target canvas cover-crop; `shotId` marks hard scene cuts (`gridCell` shows spatial grid cell e.g. `B2`).",
+                "- Coordinates `(cx, cy, x, y, w, h)` are normalized `[0..1]` in screen top-left origin (`y=0` top, `y=1` bottom), aligned to each clip's `targetAspect`; `shotId` marks hard scene cuts (`gridCell` shows spatial grid cell e.g. `B2`).",
                 "- CRITICAL TRACKING RULES WHEN THIS DATA IS PRESENT:",
-                "  1) Embed the verified `shots` and `tracks` keyframe array directly as a constant in your JS code — DO NOT waste startup time scanning frames with `runtime.detectBoxes(...)` in `init(clips)`!",
+                "  1) Embed the verified `shots` and `tracks` keyframe array directly as a constant in your JS code — DO NOT waste startup time scanning dozens of frames with `runtime.detectBoxes(...)` in `init(clips)`!",
                 "  2) Interpolate `(cx, cy, x, y, w, h)` ONLY between adjacent keyframes sharing the SAME `shotId` — snap immediately on `shotId` changes so effects/portals never lag behind or smear across cuts!",
-                "  3) When calling `runtime.segmentSam(src, w, h, prompt, opts)`, pass `{ boxes: [[x, y, w, h]], points: [{ x: cx, y: cy, label: 1 }] }` from the interpolated tracking state (key SAM cache by `shotId + timeWindow` so masks never leak across cuts).",
+                "  3) Before passing tracking boxes to `runtime.segmentSam` / `runtime.getSamMask`, verify that the report's `targetAspect` matches the output canvas aspect AND skip `hold`/collapsed outlier boxes (`w * h < 0.04` when other keyframes are large). Otherwise pass `{}` so the native segmenter runs full multi-point auto-prompting cleanly. Quantize SAM frame timestamps (~1 Hz / per shot) and let the host's native `MaskCacheManager` cache masks (do NOT bypass it with a permanent JS canvas cache, so interactive `Fix Mask` pins apply immediately!).",
                 "  4) In GLSL shaders (`v_uv.y = 1` top, `0` bottom), convert screen `cy` using `glY = 1.0 - cy`.",
                 bundleText
             )
