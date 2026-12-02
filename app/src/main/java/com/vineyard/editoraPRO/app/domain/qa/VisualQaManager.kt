@@ -21,6 +21,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.min
 
 data class QaLoopOutcome(
@@ -313,9 +314,10 @@ class VisualQaManager(
                 feedback.takeIf { it.isNotBlank() }?.let { "USER REPORTED BUG / AUTO-FIX REQUEST: \"$it\"" },
                 "",
                 "STRICT MULTI-CRITERIA VISUAL INSPECTION RULES:",
-                "1. ASPECT & FRAMING (`aspectAndFraming1to10`): Inspect EVERY single panel in collages, splits, and full-screen cuts! If ANY face or body looks squashed, stretched, squeezed horizontally/vertically, OR if orientation mismatches the user prompt/assets and crops off heads/limbs, set `aspectAndFraming1to10 <= 4` and `passed = false`!",
+                "0. USER INSTRUCTION PRECEDENCE (HIGHEST PRIORITY): Whenever USER MAIN PROMPT or USER REPORTED BUG / AUTO-FIX REQUEST explicitly asks to keep the user's original aspect ratio, keep the user's background intact, or apply only a specific body mesh/mask style from the Reference Video, judge against THAT user constraint instead of penalizing for not copying the Reference Video's aspect ratio or background scenes!",
+                "1. ASPECT & FRAMING (`aspectAndFraming1to10`): Inspect EVERY single panel in collages, splits, and full-screen cuts! If ANY face or body looks squashed, stretched, squeezed horizontally/vertically, OR if orientation violates the user prompt (e.g., forcing reference landscape when user asked for their portrait aspect) and crops off heads/limbs, set `aspectAndFraming1to10 <= 4` and `passed = false`!",
                 "2. LAYOUT & GEOMETRY (`layoutAndGeometry1to10`): Check split panel counts, exact panel proportions `[x,y,w,h]`, borderless seams vs unwanted white border lines, and unwanted floating miniature cutouts pasted over faces!",
-                "3. EFFECTS & POLISH (`effectsAndPolish1to10`): Compare intro reveal/slit curtain, directional/vertical motion blur smears, light-trail strands (multiple flowing glowing wisps vs 1 crude thick curve), flares/sparkles, and outro fade against the Reference Video & Side-by-Side sheet!",
+                "3. EFFECTS & POLISH (`effectsAndPolish1to10`): Compare intro reveal/slit curtain, directional/vertical motion blur smears, light-trail strands (multiple flowing glowing wisps vs 1 crude thick curve), flares/sparkles, and outro fade against the Reference Video & Side-by-Side sheet (while keeping the user's background intact if requested)!",
                 "4. TIMING & CUTS (`timingAndCuts1to10`): Verify whether transitions, beat-synced zoom snaps, and segment durations match the Reference Video cuts and beats.",
                 "5. COLOR & MOOD (`colorAndMood1to10`): Verify lighting, contrast, warm/cool cinematic color grade, and transition fades.",
                 "6. SUBJECT MASK / CUTOUT COMPLETENESS (when cutouts are actually requested): Check every timestamp from 0.0s to end for missing torso/limbs, flicker, background spills, or blown-out glow clouds.",
@@ -391,9 +393,9 @@ class VisualQaManager(
                 "1. NO SQUASHED/STRETCHED FACES IN PANELS: ALWAYS use `runtime.drawCover(ctx, frame, x, y, w, h, zoom)` for EVERY panel and full-screen draw!",
                 "2. REAL GPU SHADERS FOR BLUR / SMEAR / BLOOM / GRADING: Use `runtime.runShader(key, width, height, fragmentGlsl, { u_tex: srcCanvas }, { u_amount: ..., u_time: t })`.",
                 "3. MULTI-STRAND LIGHT WISPS: Draw 6-10 overlapping thin organic spline strands with `ctx.globalCompositeOperation = 'lighter'`.",
-                "4. ASPECT RATIO & FRAMING: Return updated `aspectWidth` and `aspectHeight` in `===JSON_RESULT===` if needed.",
+                "4. ASPECT RATIO & BACKGROUND PRESERVATION: Return updated `aspectWidth` and `aspectHeight` in `===JSON_RESULT===` if needed. If USER MAIN PROMPT or USER AUTO-FIX REQUEST asks to keep original/user aspect ratio or keep the user's background intact, set `aspectWidth`/`aspectHeight` to match the primary user clip's native dimensions and keep the original video frame as the base background layer!",
                 "5. COMPOSITING ISOLATION: Execute `source-in`/`destination-in` on an isolated offscreen `runtime.getCanvas('tempMask', width, height)` — NEVER on main `ctx` after drawing background!",
-                "6. ENGINE SWITCHING: If MediaPipe clipped accessories or failed on non-humans (cars, pets, anime, instruments, single person in crowd), switch cleanly to `runtime.detectBoxes` + `runtime.segmentSam` / `runtime.getSamMask`!",
+                "6. ENGINE SWITCHING & CACHE SAFETY: If MediaPipe clipped accessories or failed on non-humans (cars, pets, anime, instruments, single person in crowd), switch cleanly to `runtime.detectBoxes` + `runtime.segmentSam` / `runtime.getSamMask`. When calling `segmentSam`/`getSamMask`, quantize SAM frame timestamps (~1 Hz / per shot cut) and let the host's native `MaskCacheManager` handle caching so `Fix Mask` pins apply immediately!",
                 "7. DURATION & AUDIO: Return updated `totalDurationSec` if changed. Only call `runtime.extractAudio(...)` on video clips with `hasAudio=true` (never overwrite reference audio with silent images). Sync cuts and exponential ease-out zoom pulses to `beatsSec`/`sceneCuts`.",
                 "8. Do NOT redeclare `const tools = ...`. Declare all variables cleanly inside each `if/else` branch.",
                 "",
@@ -413,23 +415,37 @@ class VisualQaManager(
             val rewriteResp = sendVisualMediaAndStream(rewritePrompt, includeCodeRef = true)
             val parsedRw = geminiClient.parseJsonAndCodeResult(rewriteResp, "renderPipelineCode")
             val improvedCode = parsedRw.code
+            val rwJson = geminiClient.decodeJson(parsedRw.rawJson, CodeRewriteJsonResult())
 
-            if (improvedCode.isBlank() || improvedCode.trim() == activeCode.trim()) {
+            val nextDur = if (rwJson.totalDurationSec > 0.0) rwJson.totalDurationSec.toFloat() else currentDuration
+            val reqAw = rwJson.aspectWidth ?: 0
+            val reqAh = rwJson.aspectHeight ?: 0
+            val codeModified = improvedCode.isNotBlank() && improvedCode.trim() != activeCode.trim()
+            val prevW = currentW
+            val prevH = currentH
+            val prevDur = currentDuration
+
+            val newDims = if ((reqAw > 0 && reqAh > 0) || abs(nextDur - prevDur) > 0.05f) {
+                onCanvasSizeUpdate(reqAw, reqAh, nextDur)
+            } else {
+                prevW to prevH
+            }
+            val dimsOrDurModified = newDims.first != prevW || newDims.second != prevH || abs(nextDur - prevDur) > 0.05f
+
+            if (!codeModified && !dimsOrDurModified) {
                 onLog("Warning: AI did not produce modified code on this pass.")
                 break
             }
 
-            val rwJson = geminiClient.decodeJson(parsedRw.rawJson, CodeRewriteJsonResult())
-            val nextDur = if (rwJson.totalDurationSec > 0.0) rwJson.totalDurationSec.toFloat() else currentDuration
-            val newDims = onCanvasSizeUpdate(rwJson.aspectWidth ?: 0, rwJson.aspectHeight ?: 0, nextDur)
             currentW = newDims.first
             currentH = newDims.second
             currentDuration = nextDur
+            val codeToValidate = if (codeModified) improvedCode else activeCode
 
             onStatus("Applying Visual QA Pass $pass fixes...", 0.94f)
             try {
                 val validated = quickJsRunner.compileAndValidateTechnical(
-                    initialCode = improvedCode,
+                    initialCode = codeToValidate,
                     toolsCode = toolsCode,
                     clips = clips,
                     editPlan = editPlan,
@@ -465,6 +481,10 @@ class VisualQaManager(
                 throw e
             } catch (fixErr: Throwable) {
                 onLog("Visual QA Pass $pass fix failed validation (${fixErr.message}); keeping best pipeline.")
+                currentW = prevW
+                currentH = prevH
+                currentDuration = prevDur
+                onCanvasSizeUpdate(prevW, prevH, prevDur)
                 activeCode = bestCode
                 quickJsRunner.compileAndInitPipeline(bestCode, toolsCode, clips, editPlan)
                 onPipelineUpdated(activeCode, currentDuration)
